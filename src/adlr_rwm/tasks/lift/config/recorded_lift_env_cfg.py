@@ -2,10 +2,10 @@ from isaaclab.managers import TerminationTermCfg, RewardTermCfg, CurriculumTermC
 from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
-from isaaclab_tasks.contrib.lift.mdp import modify_reward_weight
 
 from adlr_rwm.tasks.lift.mdp.success import lift_success
 from adlr_rwm.tasks.lift.mdp.rewards import approach_velocity_penalty
+from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
 
 
 @configclass
@@ -28,12 +28,26 @@ class RecordedLiftRewardsConfig(lift_env_cfg.RewardsCfg):
 class RecordedLiftCurriculumCfg:
     """Curriculum terms for the MDP."""
 
-    action_rate = CurriculumTermCfg(
-        func=modify_reward_weight, params={"term_name": "action_rate", "weight": -1e-1, "num_steps": 15000}
+    joint_vel = CurriculumTermCfg(
+        func=linear_reward_weight,
+        params={
+            "term_name": "joint_vel",
+            "start_weight": -1e-4,
+            "end_weight": -1e-1,
+            "start_step": 0,
+            "end_step": 100_000,
+        },
     )
 
-    joint_vel = CurriculumTermCfg(
-        func=modify_reward_weight, params={"term_name": "joint_vel", "weight": -1e-1, "num_steps": 15000}
+    action_rate_curriculum = CurriculumTermCfg(
+        func=linear_reward_weight,
+        params={
+            "term_name": "action_rate",
+            "start_weight": -1e-4,
+            "end_weight": -1e-1,
+            "start_step": 0,
+            "end_step": 100_000,
+        },
     )
 
 
@@ -42,7 +56,7 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     # No recorder here: PPO training uses this task too and must not write a dataset. collect.py enables it.
     terminations: object = RecordedLiftTerminationsCfg()
     rewards: object = RecordedLiftRewardsConfig()
-    curriculum: object = None
+    curriculum: object = RecordedLiftCurriculumCfg()
 
     def __post_init__(self):
         super().__post_init__()
