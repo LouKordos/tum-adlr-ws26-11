@@ -377,7 +377,9 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         read_curve("forecast_calibration_over_horizon/mse_vs_variance")
         if media_error:
             read_curve("forecast_calibration_over_horizon/coverage_1sigma")
-            read_curve("sampled_predictive_nll/over_horizon")
+            nll = np.array(read_curve("sampled_predictive_nll/over_horizon"))
+            density = read_curve("sampled_predictive_nll/relative_density_over_horizon")
+            assert density == pytest.approx(100 * np.exp((nll[0] - nll) / 31))
     for field in ["all_states", *validation.state_field_slices]:
         chart_path = next(plotly.glob(f"val_forecast_mse_over_horizon/{field}_3_*.plotly.json"))
         chart = json.loads(chart_path.read_text())

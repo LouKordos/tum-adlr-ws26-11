@@ -235,3 +235,20 @@ def uncertainty_error_spearman_over_forecast_steps(curve: dict[str, list[float]]
         f"Uncertainty vs MSE by forecast step · Evaluation {step:,}",
         "Spearman ρ",
     )
+
+
+def relative_predictive_density_over_forecast_steps(
+    nll: list[float], state_dim: int, step: int, source: str
+) -> wandb.Plotly:
+    """Ratio of geometric-mean full-state densities, expressed per coordinate as a percentage of step 1."""
+    if not nll or state_dim < 1:
+        raise ValueError("Relative predictive density requires a nonempty horizon and positive state dimension")
+    scores = np.asarray(nll, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        percentages = 100.0 * np.exp((scores[0] - scores) / state_dim)
+    percentages[~np.isfinite(scores) | ~np.isfinite(scores[0])] = np.nan
+    return _horizon_chart(
+        {"Relative predictive density": percentages.tolist()},
+        f"Sampled predictive density relative to step 1 · Step {step:,} ({source})",
+        "Geometric-mean density ratio per coordinate (% of step 1)",
+    )

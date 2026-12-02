@@ -33,6 +33,7 @@ from adlr_rwm.evaluation.plots import (
     mse_growth_over_forecast_steps,
     mse_over_forecast_steps,
     predictive_nll_over_forecast_steps,
+    relative_predictive_density_over_forecast_steps,
     rollout_scenario_indices,
     uncertainty_error_spearman_over_forecast_steps,
 )
@@ -287,6 +288,10 @@ def main(cfg: DictConfig) -> None:
                 charts["sampled_predictive_nll/over_horizon"] = predictive_nll_over_forecast_steps(
                     nll, model_step, source
                 )
+                if scope:
+                    charts["sampled_predictive_nll/relative_density_over_horizon"] = (
+                        relative_predictive_density_over_forecast_steps(nll, wm.state_dim, model_step, source)
+                    )
             logged |= {f"{prefix}sampled_forecast_calibration/{key}": value for key, value in sampled.items()}
         else:
             charts |= mse_and_variance_over_forecast_steps(curves, model_step, "forecast(): single-step variance")
