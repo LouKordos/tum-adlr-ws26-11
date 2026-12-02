@@ -87,11 +87,11 @@ def render_evaluation_video(
     expected = {f"{name}.mp4": name for name in scenarios}
     renderers = ("kit", "newton") if renderer == "auto" else (renderer,)
     try:
-        deadline = time.monotonic() + timeout_seconds
         output_dir.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(_RENDER_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
         try:
-            _acquire_render_slot(lock_fd, deadline)
+            _acquire_render_slot(lock_fd, time.monotonic() + timeout_seconds)
+            deadline = time.monotonic() + timeout_seconds
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             for backend in renderers:

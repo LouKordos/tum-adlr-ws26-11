@@ -7,6 +7,7 @@ import sys
 import time
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -254,6 +255,40 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
 
         metrics, _ = evaluate(model, batches, normalize, "mse", {"state": 1}, validation.state_field_slices)
         assert metrics["mse"] == pytest.approx(val_rows[snapshot["step"]]["val/mse"])
+
+
+def test_waiting_for_render_slot_does_not_spend_render_budget(tmp_path, monkeypatch):
+    now = 0.0
+    budgets = []
+
+    def wait_for_slot(_lock_fd, deadline):
+        nonlocal now
+        assert deadline == 180
+        now = 159
+
+    def run_renderer(command, _output_log, _lock_fd, deadline):
+        nonlocal now
+        backend = command[command.index("--renderer") + 1]
+        budgets.append((backend, deadline - now))
+        if backend == "kit":
+            now = deadline
+            raise subprocess.TimeoutExpired(command, timeout=budgets[-1][1])
+        return 1
+
+    monkeypatch.setattr(video, "_RENDER_LOCK", tmp_path / "render.lock")
+    monkeypatch.setattr(video, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(video, "_acquire_render_slot", wait_for_slot)
+    monkeypatch.setattr(video, "_run_renderer", run_renderer)
+    video.render_evaluation_video(
+        tmp_path / "render.py",
+        tmp_path / "eval_step_001000.pt",
+        tmp_path / "videos",
+        scenarios=["random"],
+        device=torch.device("cpu"),
+        renderer="auto",
+        timeout_seconds=180,
+    )
+    assert budgets == [("kit", 120), ("newton", 60)]
 
 
 @pytest.mark.parametrize("renderer", ["kit", "auto"])

@@ -76,7 +76,7 @@ logging:
   rollout_video:             # 720p, 30 fps ghost replay of one window per validation rollout scenario
     enabled: true
     renderer: auto           # auto tries Kit RTX and falls back to Newton if Kit cannot render
-    timeout_seconds: 180     # shared budget for waiting for a render slot and running the renderer
+    timeout_seconds: 180     # separate limits for waiting for a render slot and rendering
   watch_interval: 500        # gradient histograms in wandb every N steps (0 = off)
   wandb:
     enabled: true
