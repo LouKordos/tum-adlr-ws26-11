@@ -57,7 +57,7 @@ loss:
 
 logging:
   log_interval: 50            # optimizer steps
-  eval_interval: 1000         # optimizer steps, plus once after the last step (0 = only then)
+  eval_interval: 500         # optimizer steps, plus once after the last step (0 = only then)
   eval_windows: 50000         # fixed random subset of the val windows (~370k) used by every evaluation (null = all)
   sampled_eval:               # Monte Carlo rollouts (sample_forecast): calibration of the uncertainty propagated over the rollout
     windows: 2048             # fixed random subset of the eval windows above (0 = off: calibration charts from forecast())
