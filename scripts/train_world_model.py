@@ -438,6 +438,22 @@ def main(cfg: DictConfig) -> None:
         ).items():
             scenario_logged |= window_forecast_logs(f"val_scenario_{name}", windows, selected_step)
 
+    long_horizon = tr.logging.long_horizon_eval
+    if scenario_limit and long_horizon.steps and long_horizon.windows:
+        if long_horizon.steps <= wm.forecast_horizon:
+            log.warning("Skipping long validation: %d steps must exceed the training horizon", long_horizon.steps)
+        else:
+            long_dataset = datasets["val"].with_forecast_horizon(long_horizon.steps)
+            if not len(long_dataset):
+                log.warning("Skipping long validation: no complete windows for %d forecast steps", long_horizon.steps)
+            else:
+                _, (states, actions) = load_random_windows(long_dataset, long_horizon.windows)
+                for name, chosen in rollout_scenario_indices(
+                    states, field_slices, scenario_limit, wm.history_horizon
+                ).items():
+                    scope = f"val_long_{long_horizon.steps}_steps_{name}"
+                    scenario_logged |= window_forecast_logs(scope, (states[chosen], actions[chosen]), selected_step)
+
     # Test once, with the selected checkpoint. Never use it for decisions.
     test, _ = evaluate(
         model, islice(loaders["test"], tr.limit_batches), normalize, tr.loss.type, loss_weights, field_slices

@@ -171,6 +171,8 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             f"logging.sampled_eval.windows={4 if media_error else 0}",
             "logging.sampled_eval.particles_per_head=2",
             "logging.scenario_eval_windows=6",
+            f"logging.long_horizon_eval.steps={6 if media_error else 250}",
+            "logging.long_horizon_eval.windows=16",
             "logging.rollout_plots.num_windows=2",
             "logging.rollout_plots.pool_windows=16",
             "logging.rollout_plots.particles_per_head=2",
@@ -232,6 +234,8 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         assert not row["spearman_summary"]
     post_training = next(row for row in history if "test/mse" in row)
     scopes = [(f"val_scenario_{scenario}", 2) for scenario in scenarios]
+    if media_error:
+        scopes += [(f"val_long_6_steps_{scenario}", 6) for scenario in scenarios]
     assert post_training["holdout_windows"].keys() == {f"{scope}/windows" for scope, _ in scopes}
     best_step = torch.load(run_dir / "best.pt", map_location="cpu")["step"]
     assert not any("_by_forecast_step/" in key for key in post_training["holdout_scalars"])
@@ -239,6 +243,8 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         assert f"{scope}/mse" in post_training["holdout_scalars"]
         assert post_training["holdout_scalars"][f"{scope}/checkpoint_step"] == best_step
         assert f"{scope}/uncertainty_error_spearman_summary/epistemic_valid_steps" in post_training["holdout_scalars"]
+    if not media_error:
+        assert "no complete windows for 250 forecast steps" in execution.stdout
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8

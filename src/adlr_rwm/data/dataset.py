@@ -6,6 +6,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -244,6 +245,24 @@ class RWMDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self._windows)
+
+    def with_forecast_horizon(self, steps: int) -> RWMDataset:
+        """View the same recorded episodes at a longer forecast horizon, keeping only complete windows.
+
+        The view shares preloaded tensors and owns its file handles and cache. It may have zero windows.
+        Shorter horizons require constructing a new dataset because they may use episodes absent from this index.
+        """
+        if steps < self.forecast_horizon:
+            raise ValueError(f"Forecast horizon must be at least {self.forecast_horizon} for this view")
+        view = copy(self)  # The dataset's state protocol restores independent handles and cache.
+        view.forecast_horizon = steps
+        view.sequence_length = self.history_horizon + steps
+        view._windows = [
+            (episode, start)
+            for episode, start in self._windows
+            if start + view.sequence_length <= self._episodes[episode].length
+        ]
+        return view
 
     def window_location(self, idx: int) -> tuple[str, int]:
         """Return the episode name and source row of a window in this dataset."""
