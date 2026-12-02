@@ -1,12 +1,15 @@
 """Figures and wandb charts of world model forecasts."""
 
+from math import isfinite
+
 import numpy as np
 import torch
 import wandb
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from plotly import graph_objects as go
 
-from .metrics import GAUSSIAN_COVERAGE, fixed_rng
+from .metrics import GAUSSIAN_COVERAGE, fixed_rng, relative_mse
 
 # Rollout plot scenarios, from the object's linear speed in m/s
 STILL_SPEED = 0.02  # below: the object rests
@@ -119,58 +122,98 @@ def figure_to_array(fig: Figure) -> np.ndarray:
     return np.asarray(canvas.buffer_rgba())
 
 
-def mse_and_variance_over_forecast_steps(
-    mse_curves: list[tuple[int, list[float]]], curves: dict[str, dict[str, list[float]]], step: int, source: str
-) -> dict:
-    """wandb charts over the forecast horizon. Keys go after the split, e.g. "val_".
+def _horizon_chart(series: dict[str, list[float]], title: str, ylabel: str, *, log_scale: bool = False) -> wandb.Plotly:
+    """Share the figure styling across horizon charts and return interactive W&B media.
 
-    horizon/mse_per_eval: the MSE (mean over all dims) of every evaluation so far, one line each (mse_curves:
-        (training step, MSE per forecast step)). wandb shows the latest version of a chart, so it has to contain all
-        evaluations.
-    horizon/mse_vs_variance: MSE and predicted variance of the latest evaluation, mean over all dims. They match if
-        the uncertainty is calibrated. From the curves of evaluate_sampled() (or evaluate(), whose variance is that of
-        a single step), source says which, for the titles.
-    horizon_per_field/<field>: the same for the dims of each state field, whose errors differ by orders of magnitude.
+    The figure's title appears inside the chart. The key passed to `run.log` sets the W&B section and panel name.
     """
-    horizon = list(range(1, len(mse_curves[-1][1]) + 1))
+    horizon = list(range(1, len(next(iter(series.values()))) + 1))
+    mode = "lines" if len(horizon) > 1 else "markers"
+    figure = go.Figure()
+    for index, (name, values) in enumerate(series.items()):
+        # A golden-angle hue separates neighboring traces and keeps existing colors as the history grows.
+        hue = index * 137.507764 % 360
+        lightness = (44, 53, 34)[index // 128 % 3]
+        saturation = (70, 55, 82)[index // 384 % 3]
+        color = f"hsl({hue:.4f}, {saturation}%, {lightness}%)"
+        y = [value if isfinite(value) else None for value in values]  # W&B's Plotly JSON needs nulls for gaps
+        # Mark valid points next to gaps, where the line alone may have no segment to draw.
+        trace_mode = "lines+markers" if None in y else mode
+        figure.add_scatter(x=horizon, y=y, name=name, mode=trace_mode, line_color=color, marker_color=color)
+    # A linear scale keeps exact zero errors visible.
+    yscale = (
+        "log"
+        if log_scale and all(value > 0 for values in series.values() for value in values if isfinite(value))
+        else "linear"
+    )
+    figure.update_layout(template="plotly_white", title=title, xaxis_title="Forecast step", yaxis_title=ylabel)
+    figure.update_yaxes(type=yscale)
+    return wandb.Plotly(figure)
 
-    def mse_vs_variance(curve: dict[str, list[float]], dims: str):
-        return wandb.plot.line_series(
-            horizon,
-            [curve["mse"], curve["variance"], curve["aleatoric_var"], curve["epistemic_var"]],
-            keys=["MSE", "predicted variance", "aleatoric variance", "epistemic variance"],
-            title=f"Val MSE vs predicted variance over the forecast horizon, {dims} (step {step}, {source})",
-            xname="forecast step",
-        )
 
-    charts = {
-        "horizon/mse_per_eval": wandb.plot.line_series(
-            horizon,
-            [curve for _, curve in mse_curves],
-            keys=[f"step {eval_step}" for eval_step, _ in mse_curves],
-            title="Val MSE over the forecast horizon, one line per evaluation",
-            xname="forecast step",
-        ),
-        "horizon/mse_vs_variance": mse_vs_variance(curves["all"], "all dims"),
-    }
-    charts |= {f"horizon_per_field/{group}": mse_vs_variance(c, group) for group, c in curves.items() if group != "all"}
-    return charts
+def _state_label(group: str) -> str:
+    return "All states" if group == "all" else group.replace("_", " ")
 
 
-def coverage_over_forecast_steps(curves: dict[str, dict[str, list[float]]], step: int, source: str) -> dict:
-    """wandb charts of the coverage over the forecast horizon, from the curves of evaluate_sampled().
-
-    horizon/coverage_{1sigma,2sigma}: share of true states within ±1σ/±2σ of the predicted mean, over all dims and per
-    state field, with the share for a Gaussian as reference. Keys go after the split, e.g. "val_".
-    """
-    horizon = list(range(1, len(curves["all"]["mse"]) + 1))
+def mse_over_forecast_steps(history: list[tuple[int, dict[str, list[float]]]]) -> dict[str, wandb.Plotly]:
+    """Validation MSE for every evaluation so far, averaged over the components of each named state field."""
     return {
-        f"horizon/coverage_{z}": wandb.plot.line_series(
-            horizon,
-            [curve[f"coverage_{z}"] for curve in curves.values()] + [[share] * len(horizon)],
-            keys=[*(f"{group} dims" if group == "all" else group for group in curves), "Gaussian"],
-            title=f"Val coverage ±{z[0]}σ over the forecast horizon (step {step}, {source})",
-            xname="forecast step",
+        f"forecast_mse_over_horizon/{'all_states' if group == 'all' else group}": _horizon_chart(
+            {f"Step {step:,}": curves[group] for step, curves in history},
+            f"Validation MSE over the forecast horizon · {_state_label(group)}",
+            "MSE (normalized states)",
+            log_scale=True,
+        )
+        for group in history[-1][1]
+    }
+
+
+def mse_growth_over_forecast_steps(curves: dict[str, dict[str, list[float]]], step: int) -> dict[str, wandb.Plotly]:
+    """Compare how quickly validation error changes from its first-step value across state fields."""
+    series = {}
+    for group, curve in curves.items():
+        growth = relative_mse(curve["mse"])
+        if growth is not None:
+            series[_state_label(group)] = growth
+    if not series:
+        return {}
+    return {
+        "mse_growth_over_horizon/growth_curves": _horizon_chart(
+            series, f"Validation MSE growth by state field · Step {step:,}", "MSE ÷ step-1 MSE"
+        )
+    }
+
+
+def mse_and_variance_over_forecast_steps(
+    curves: dict[str, dict[str, list[float]]], step: int, source: str
+) -> dict[str, wandb.Plotly]:
+    """Compare MSE and variance from the same validation forecast, with one panel per state field."""
+    return {
+        f"forecast_calibration_over_horizon/{'mse_vs_variance' if group == 'all' else group}": _horizon_chart(
+            {
+                "MSE": curve["mse"],
+                "Predicted variance": curve["variance"],
+                "Aleatoric variance": curve["aleatoric_var"],
+                "Epistemic variance": curve["epistemic_var"],
+            },
+            f"MSE vs variance · {_state_label(group)} · Step {step:,} ({source})",
+            "MSE or variance (normalized states)",
+        )
+        for group, curve in curves.items()
+    }
+
+
+def coverage_over_forecast_steps(
+    curves: dict[str, dict[str, list[float]]], step: int, source: str
+) -> dict[str, wandb.Plotly]:
+    """Share of true states within the predicted bands, with Gaussian coverage as a reference."""
+    horizon = len(curves["all"]["mse"])
+    return {
+        f"forecast_calibration_over_horizon/coverage_{z}": _horizon_chart(
+            {_state_label(group): curve[f"coverage_{z}"] for group, curve in curves.items()}
+            | {"Gaussian reference": [share] * horizon},
+            f"Coverage within ±{z[0]}σ · Step {step:,} ({source})",
+            "Fraction of true states within the band",
         )
         for z, share in GAUSSIAN_COVERAGE.items()
     }

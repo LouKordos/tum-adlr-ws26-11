@@ -13,12 +13,14 @@ import h5py
 import numpy as np
 import pytest
 import torch
+import wandb
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, Subset
 
 from adlr_rwm.data.dataset import DEFAULT_STATE_FIELDS, RWMDataset
 from adlr_rwm.data.split import make_split
 from adlr_rwm.evaluation import evaluate, pick_rollout_scenarios, video
+from adlr_rwm.evaluation.plots import mse_over_forecast_steps
 from adlr_rwm.models import SystemDynamicsEnsemble
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +87,11 @@ def record_log(self, data, step=None, **kwargs):
         row = {key: data[key] for key in ('val/mse', 'test/mse') if key in data}
         row['step'] = step
         row['videos'] = sorted(key.split('/')[1] for key, value in data.items() if isinstance(value, wandb.Video))
-        row['plots'] = sorted(key.split('/')[1] for key in data if key.startswith('val_rollouts/'))
+        row['plots'] = sorted(key.split('/')[1] for key in data if key.startswith('val_rollout_trajectory_plots/'))
+        row['growth'] = {key.split('/')[1]: value for key, value in data.items()
+                         if key.startswith('val_mse_growth_over_horizon/') and isinstance(value, float)}
+        row['calibration'] = 'val_sampled_forecast_calibration/coverage_1sigma' in data
+        row['per_step'] = 'val_mse_by_forecast_step/mse_step_1' in data
         with Path(os.environ['TEST_LOG']).open('a') as file:
             file.write(json.dumps(row) + '\\n')
 
@@ -126,6 +132,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     wrapper.write_text(RUN_TRAINER)
     log_path = tmp_path / "wandb-log.jsonl"
     run_dir = tmp_path / "run"
+    loss_type = "gaussian_nll" if media_error else "mse"
     opts = [
         f"hydra.run.dir={run_dir}",
         "device=cpu",
@@ -135,7 +142,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         "world_model.base.hidden_size=8",
         "world_model.base.num_layers=1",
         "world_model.state_head.mean.hidden_dims=[8]",
-        "world_model.state_head.logstd=null",
+        "world_model.state_head.logstd.hidden_dims=[8]" if media_error else "world_model.state_head.logstd=null",
     ]
     opts += [
         f"world_model.training.{override}"
@@ -147,12 +154,13 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             "dataloader.pin_memory=false",
             "num_epochs=1",
             "limit_batches=3",
-            "loss.type=mse",
+            f"loss.type={loss_type}",
             "checkpoint.interval=1",
             "logging.eval_interval=2",
             "logging.eval_windows=17",
             "logging.log_interval=1",
-            "logging.sampled_eval.windows=0",
+            f"logging.sampled_eval.windows={4 if media_error else 0}",
+            "logging.sampled_eval.particles_per_head=2",
             "logging.rollout_plots.num_windows=2",
             "logging.rollout_plots.pool_windows=16",
             "logging.rollout_plots.particles_per_head=2",
@@ -200,6 +208,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     scenarios = ["impact", "in_motion", "lift_off", "random"]
     assert val_rows[2]["plots"] == val_rows[3]["plots"] == scenarios
     assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
+    assert all(row["calibration"] == media_error and row["per_step"] for row in val_rows.values())
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
@@ -244,6 +253,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             np.testing.assert_array_equal(expected_plots[scenario][0][0, :, :9], recorded)
 
     batches = list(islice(DataLoader(val_subset, batch_size=4), 3))
+    curves_by_step = {}
     for snapshot in (first, final):
         model = SystemDynamicsEnsemble(OmegaConf.create(snapshot["config"]["world_model"]))
         model.load_state_dict(snapshot["model"])
@@ -253,8 +263,48 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             action_mean, action_std = stats["action"]
             return (batch["state"] - state_mean) / state_std, (batch["action"] - action_mean) / action_std
 
-        metrics, _ = evaluate(model, batches, normalize, "mse", {"state": 1}, validation.state_field_slices)
+        metrics, curves = evaluate(model, batches, normalize, loss_type, {"state": 1}, validation.state_field_slices)
         assert metrics["mse"] == pytest.approx(val_rows[snapshot["step"]]["val/mse"])
+        curves_by_step[snapshot["step"]] = curves
+        expected_growth = {
+            "all_states" if field == "all" else field: curve["mse"][-1] / curve["mse"][0]
+            for field, curve in curves.items()
+        }
+        assert val_rows[snapshot["step"]]["growth"] == pytest.approx(expected_growth)
+
+    media = next(run_dir.glob("wandb/offline-run-*/files/media"))
+    assert not list(media.rglob("*.table.json"))
+    plotly = media / "plotly"
+    growth_path = next(plotly.glob("val_mse_growth_over_horizon/growth_curves_3_*.plotly.json"))
+    growth = json.loads(growth_path.read_text())
+    assert {trace["name"]: trace["y"][-1] for trace in growth["data"]} == pytest.approx(
+        {
+            "All states" if name == "all_states" else name.replace("_", " "): value
+            for name, value in val_rows[3]["growth"].items()
+        }
+    )
+    calibration = plotly / "val_forecast_calibration_over_horizon"
+    assert bool(list(calibration.glob("coverage_1sigma_3_*.plotly.json"))) == media_error
+    for field in ["all_states", *validation.state_field_slices]:
+        chart_path = next(plotly.glob(f"val_forecast_mse_over_horizon/{field}_3_*.plotly.json"))
+        chart = json.loads(chart_path.read_text())
+        assert chart["layout"]["yaxis"]["type"] == "log"
+        assert [trace["name"] for trace in chart["data"]] == ["Step 2", "Step 3"]
+        assert len({trace["line"]["color"] for trace in chart["data"]}) == 2
+        for step, trace in zip((2, 3), chart["data"], strict=True):
+            assert trace["x"] == [1, 2]
+            assert trace["y"] == pytest.approx(curves_by_step[step]["all" if field == "all_states" else field]["mse"])
+
+
+def test_mse_history_keeps_valid_points_after_nonfinite_errors(tmp_path):
+    history = [(10, {"all": [1.0, float("nan"), float("inf")]}), (20, {"all": [0.5, 1.0, 2.0]})]
+    with wandb.init(mode="offline", dir=str(tmp_path)) as run:
+        run.log(mse_over_forecast_steps(history))
+
+    chart = json.loads(next(tmp_path.rglob("*.plotly.json")).read_text())
+    assert chart["layout"]["yaxis"]["type"] == "log"
+    assert chart["data"][0]["mode"] == "lines+markers"
+    assert [trace["y"] for trace in chart["data"]] == [[1.0, None, None], [0.5, 1.0, 2.0]]
 
 
 def test_waiting_for_render_slot_does_not_spend_render_budget(tmp_path, monkeypatch):

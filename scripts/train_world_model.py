@@ -28,7 +28,7 @@ from adlr_rwm.evaluation import (
     mse_and_variance_over_forecast_steps,
     rollout_figure,
 )
-from adlr_rwm.evaluation.plots import rollout_scenario_indices
+from adlr_rwm.evaluation.plots import mse_growth_over_forecast_steps, mse_over_forecast_steps, rollout_scenario_indices
 from adlr_rwm.evaluation.video import render_evaluation_video
 from adlr_rwm.models import LOSS_TERMS, SystemDynamicsEnsemble
 
@@ -41,11 +41,18 @@ def hms(seconds: float) -> timedelta:
 
 
 def wandb_keys(split: str, metrics: dict[str, float]) -> dict[str, float]:
-    """Prefix evaluation metrics with the split. The per-step MSEs get their own section, e.g. val_per_step/mse_step_1."""
-    return {
-        (f"{split}_per_step/{key}" if key.startswith("mse_step_") else f"{split}/{key}"): value
-        for key, value in metrics.items()
-    }
+    """Group evaluation scalars by split and put horizon statistics in their own sections."""
+    logged = {}
+    for key, value in metrics.items():
+        if key.startswith("mse_step_"):
+            logged[f"{split}_mse_by_forecast_step/{key}"] = value
+        elif key == "mse_growth" or key.startswith("mse_growth_"):
+            if math.isfinite(value):
+                group = "all_states" if key == "mse_growth" else key.removeprefix("mse_growth_")
+                logged[f"{split}_mse_growth_over_horizon/{group}"] = value
+        else:
+            logged[f"{split}/{key}"] = value
+    return logged
 
 
 def log_validation(run, metrics: dict, step: int, clips: dict[str, Path]) -> None:
@@ -230,7 +237,7 @@ def main(cfg: DictConfig) -> None:
         return path
 
     last_eval_step = None
-    mse_curves = []  # (training step, val MSE per forecast step) of every evaluation, for the horizon chart
+    mse_history = []  # (training step, MSE per forecast step by state field)
 
     def validate() -> float:
         """Save and log the validation results. Returns the time it took."""
@@ -241,16 +248,18 @@ def main(cfg: DictConfig) -> None:
         checkpoint = save_checkpoint(
             f"eval_step_{step:06d}.pt", training_state=False, val=val, rollout_windows=playback_windows
         )
-        mse_curves.append((step, curves["all"]["mse"]))
+        mse_history.append((step, {group: curve["mse"] for group, curve in curves.items()}))
         logged = wandb_keys("val", val)
+        charts = mse_over_forecast_steps(mse_history)
+        charts |= mse_growth_over_forecast_steps(curves, step)
         if sampled_windows is not None:
             sampled, sampled_curves = evaluate_sampled(model, *sampled_windows, normalize, num_particles, field_slices)
             source = f"{num_particles} particles x {len(sampled_windows[0])} windows"
-            charts = mse_and_variance_over_forecast_steps(mse_curves, sampled_curves, step, source)
+            charts |= mse_and_variance_over_forecast_steps(sampled_curves, step, source)
             charts |= coverage_over_forecast_steps(sampled_curves, step, source)
-            logged |= {f"val_sampled/{key}": value for key, value in sampled.items()}
+            logged |= {f"val_sampled_forecast_calibration/{key}": value for key, value in sampled.items()}
         else:
-            charts = mse_and_variance_over_forecast_steps(mse_curves, curves, step, "forecast(): single-step variance")
+            charts |= mse_and_variance_over_forecast_steps(curves, step, "forecast(): single-step variance")
         logged |= {f"val_{name}": chart for name, chart in charts.items()}
         logged["epoch"] = epoch
         particles = plots.particles_per_head * wm.ensemble_size
@@ -258,7 +267,7 @@ def main(cfg: DictConfig) -> None:
             settings = (plots.dims, particles, plots.trajectories, plots.dpi)
             fig = rollout_figure(model, *windows, normalize, stats, field_slices, *settings)
             caption = f"step {step}, {scenario}. Bands: ±1σ/±2σ over {particles} sampled rollouts (sample_forecast)"
-            logged[f"val_rollouts/{scenario}"] = wandb.Image(figure_to_array(fig), caption=caption)
+            logged[f"val_rollout_trajectory_plots/{scenario}"] = wandb.Image(figure_to_array(fig), caption=caption)
         is_best = val[tr.checkpoint.best_metric] < best
         if is_best:
             best = val[tr.checkpoint.best_metric]

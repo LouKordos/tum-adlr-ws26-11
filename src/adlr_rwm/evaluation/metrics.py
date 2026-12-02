@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
+from math import inf, nan
 
 import torch
 
@@ -11,6 +12,12 @@ from adlr_rwm.models import LOSS_TERMS
 GAUSSIAN_COVERAGE = {"1sigma": 0.6827, "2sigma": 0.9545}
 # Windows per sample_forecast call are chosen so that windows * particles stays below this (GPU memory)
 MAX_PARTICLE_ROWS = 2**15
+
+
+def relative_mse(mse: list[float]) -> list[float] | None:
+    """MSE at each forecast step divided by step 1, undefined for a zero or nonfinite baseline."""
+    first = mse[0]
+    return [value / first for value in mse] if 0 < first < inf else None
 
 
 @contextmanager
@@ -81,8 +88,6 @@ def evaluate(
     metrics["mse"] = mse.mean().item()  # headline number: all steps and dims, comparable across loss types
     metrics |= {f"mse_step_{k + 1}": value.item() for k, value in enumerate(mse.mean(dim=1))}
     metrics |= {f"mse_{name}": mse[:, dims].mean().item() for name, dims in field_slices.items()}
-    # How much the error grows from the first to the last forecast step (compounding errors)
-    metrics["mse_growth"] = metrics[f"mse_step_{model.forecast_horizon}"] / metrics["mse_step_1"]
     window_err = torch.cat(window_err)
     for name, values in (("aleatoric", torch.cat(aleatoric)), ("epistemic", torch.cat(epistemic))):
         metrics[name] = values.mean().item()
@@ -94,6 +99,10 @@ def evaluate(
         group: {name: values[:, dims].mean(dim=1).tolist() for name, values in per_dim.items()}
         for group, dims in ({"all": slice(None)} | field_slices).items()
     }
+    for group, curve in curves.items():
+        growth = relative_mse(curve["mse"])
+        key = "mse_growth" if group == "all" else f"mse_growth_{group}"
+        metrics[key] = growth[-1] if growth is not None else nan
     return metrics, curves
 
 
