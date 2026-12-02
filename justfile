@@ -4,7 +4,7 @@
 set positional-arguments
 
 # `train` runs every combination of these, e.g. `uv run just seeds=0 losses=gaussian_nll train` for a single run
-seeds := "0,1,2"
+seeds := "0"
 losses := "gaussian_nll,mse"
 # How many runs train at the same time, e.g. `uv run just parallel=3 train` (each needs its own GPU memory and RAM)
 parallel := "1"
@@ -21,8 +21,8 @@ collect *args:
 # Train every seed with every loss type, `parallel` runs at a time
 train *overrides:
     #!/usr/bin/env bash
-    # One line "<loss> <seed>" per run. xargs starts `parallel` runs at a time and exits with 123 if any run failed.
-    for loss in {{replace(losses, ",", " ")}}; do for seed in {{replace(seeds, ",", " ")}}; do echo "$loss $seed"; done; done |
+    # Queue both losses for a seed before moving to the next seed.
+    for seed in {{replace(seeds, ",", " ")}}; do for loss in {{replace(losses, ",", " ")}}; do echo "$loss $seed"; done; done |
         xargs -P {{parallel}} -I {} bash -c 'read -r loss seed <<< "$1"; shift; exec uv run python scripts/train_world_model.py \
             seed=$seed world_model.training.loss.type=$loss hydra.run.dir=outputs/{{sweep}}/${loss}_seed_$seed \
             world_model.training.logging.wandb.group={{sweep}}_$loss "$@"' run {} "$@"
