@@ -95,6 +95,8 @@ def record_log(self, data, step=None, **kwargs):
         row['predictive_nll'] = data.get('val_sampled_predictive_nll/mean')
         row['spearman'] = {key: value for key, value in data.items()
                            if '_uncertainty_error_spearman_by_forecast_step/' in key and isinstance(value, float)}
+        row['spearman_summary'] = {key: value for key, value in data.items()
+                                   if '_uncertainty_error_spearman_summary/' in key}
         row['holdout_windows'] = {key: value for key, value in data.items()
                                   if ('_long_' in key or '_scenario_' in key) and key.endswith('/windows')}
         row['holdout_scalars'] = {key: value for key, value in data.items()
@@ -227,6 +229,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             for kind in kinds
             for step in (1, 2)
         }
+        assert not row["spearman_summary"]
     post_training = next(row for row in history if "test/mse" in row)
     scopes = [(f"val_scenario_{scenario}", 2) for scenario in scenarios]
     assert post_training["holdout_windows"].keys() == {f"{scope}/windows" for scope, _ in scopes}
@@ -235,6 +238,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     for scope, _ in scopes:
         assert f"{scope}/mse" in post_training["holdout_scalars"]
         assert post_training["holdout_scalars"][f"{scope}/checkpoint_step"] == best_step
+        assert f"{scope}/uncertainty_error_spearman_summary/epistemic_valid_steps" in post_training["holdout_scalars"]
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
@@ -354,7 +358,16 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
 
         read_curve("forecast_mse_over_horizon/robot_joint_position")
         read_curve("mse_growth_over_horizon/growth_curves")
-        read_curve("uncertainty_error_spearman_by_forecast_step/over_horizon")
+        spearman_path = next(
+            plotly.glob(f"{scope}/uncertainty_error_spearman_by_forecast_step/over_horizon_3_*.plotly.json")
+        )
+        for trace in json.loads(spearman_path.read_text())["data"]:
+            assert trace["x"] == list(range(1, steps + 1))
+            valid = [value for value in trace["y"] if value is not None]
+            prefix = f"{scope}/uncertainty_error_spearman_summary/{trace['name'].lower()}"
+            assert post_training["holdout_scalars"][f"{prefix}_valid_steps"] == len(valid)
+            mean = post_training["holdout_scalars"].get(f"{prefix}_mean")
+            assert mean == (pytest.approx(np.mean(valid)) if valid else None)
         read_curve("forecast_calibration_over_horizon/mse_vs_variance")
         if media_error:
             read_curve("forecast_calibration_over_horizon/coverage_1sigma")

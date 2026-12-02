@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
-from math import inf, nan
+from math import inf, isfinite, nan
 
 import numpy as np
 import torch
@@ -76,7 +76,8 @@ def evaluate(
     + epistemic_var is the predicted variance of a single step: forecast() feeds back the mean, so it doesn't include
     the uncertainty accumulated over the rollout (that is evaluate_sampled()).
     The "all" group also has Spearman correlations of uncertainty with per-window MSE at each forecast step.
-    An explicit ``steps`` computes forecast metrics only. The training loss requires its original horizon.
+    An explicit ``steps`` computes forecast metrics only and includes correlation summaries over defined steps.
+    The training loss requires its original horizon.
     """
     forecast_steps = model.forecast_horizon if steps is None else steps
     if forecast_steps <= 0:
@@ -126,6 +127,11 @@ def evaluate(
         coefficients = _spearman_by_forecast_step(errors, uncertainty)
         correlations[key] = coefficients
         metrics.update({f"{key}_step_{step}": rho for step, rho in enumerate(coefficients, start=1)})
+        if steps is not None:
+            valid = [rho for rho in coefficients if isfinite(rho)]
+            metrics[f"{key}_valid_steps"] = len(valid)
+            if valid:
+                metrics[f"{key}_mean"] = sum(valid) / len(valid)
     per_dim = {"mse": mse} | {name: value / n for name, value in var_sums.items()}  # each [forecast step, state dim]
     per_dim["variance"] = per_dim["aleatoric_var"] + per_dim["epistemic_var"]
     curves = {

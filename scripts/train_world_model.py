@@ -61,10 +61,11 @@ def wandb_keys(split: str, metrics: dict[str, float], scope: str | None = None) 
             if math.isfinite(value):
                 group = "all_states" if key == "mse_growth" else key.removeprefix("mse_growth_")
                 logged[f"{prefix}mse_growth_over_horizon/{group}"] = value
-        elif "_error_spearman_step_" in key:
+        elif "_error_spearman_" in key:
             if math.isfinite(value):
-                name = key.replace("_error_spearman_", "_", 1)
-                logged[f"{prefix}uncertainty_error_spearman_by_forecast_step/{name}"] = value
+                kind, _, statistic = key.partition("_error_spearman_")
+                section = "by_forecast_step" if statistic.startswith("step_") else "summary"
+                logged[f"{prefix}uncertainty_error_spearman_{section}/{kind}_{statistic}"] = value
         else:
             logged[f"{scope or split}/{key}"] = value
     return logged
