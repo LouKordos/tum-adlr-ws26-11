@@ -477,24 +477,12 @@ def ghost_asset_matcher(env, ghost_assets: set[str]):
     return lambda path: any(pattern.fullmatch(path) for pattern in patterns)
 
 
-def style_ghost_env(visualizer, env, ghost_assets: set[str]) -> None:
-    """Make the predicted assets of the ghost env tinted (and transparent in the overlay layout). In the overlay
-    layout, also hide the rest of the ghost env (e.g. its table): it would be drawn exactly on top of the recorded
-    env's copy and only cause flickering. These changes only affect drawing, physics never sees them."""
+def _style_ghost_env_newton(visualizer, env, ghost_assets: set[str]) -> None:
+    """Tint prediction shapes in the Newton model and hide duplicate scenery in the overlay layout."""
     is_ghost_asset = ghost_asset_matcher(env, ghost_assets)
-    opacity = args_cli.ghost_opacity if args_cli.layout == "overlay" else 1.0  # side by side it can stay opaque
     hide_rest = args_cli.layout == "overlay"
-    if args_cli.renderer == "kit":
-        _style_ghost_env_kit(env, is_ghost_asset, opacity, hide_rest)
-    else:
-        _style_ghost_env_newton(visualizer, is_ghost_asset, opacity, hide_rest)
-
-
-def _style_ghost_env_newton(visualizer, is_ghost_asset, opacity: float, hide_rest: bool) -> None:
-    """Newton: the visualizer keeps its own Newton model of the scene (built from the USD stage) with one entry per
-    rendered shape. Each shape knows which env ("world") it belongs to (model.shape_world), its prim path
-    (model.shape_label), color and opacity. The viewer re-reads color and opacity from the model every frame, so
-    changing them once here is enough."""
+    opacity = args_cli.ghost_opacity if hide_rest else 1.0
+    # The viewer reads these arrays each frame, so one edit here applies to the whole replay.
     model = visualizer.backend.model
     worlds = model.shape_world.numpy()
     opacities = model.shape_opacity.numpy()
@@ -511,7 +499,7 @@ def _style_ghost_env_newton(visualizer, is_ghost_asset, opacity: float, hide_res
     model.shape_color.assign(colors)
 
 
-def _style_ghost_env_kit(env, is_ghost_asset, opacity: float, hide_rest: bool) -> None:
+def _style_ghost_env_kit(env, _env_ids, ghost_assets: set[str]) -> None:
     """Kit/RTX: renders the USD stage directly, so the ghost look is a USD material. We create one tinted,
     semi-transparent material and bind it to the ghost env's predicted assets. "stronger than descendants" makes it
     override the materials the robot's meshes have themselves. Everything else in the ghost env is made invisible."""
@@ -519,10 +507,14 @@ def _style_ghost_env_kit(env, is_ghost_asset, opacity: float, hide_rest: bool) -
     import isaaclab.sim as sim_utils
     from pxr import UsdGeom
 
-    stage = sim_utils.get_current_stage()
+    is_ghost_asset = ghost_asset_matcher(env, ghost_assets)
+    hide_rest = args_cli.layout == "overlay"
+    opacity = args_cli.ghost_opacity if hide_rest else 1.0
+    stage = env.sim.stage
     material_path = "/World/Looks/WorldModelGhost"
     material_cfg = sim_utils.PreviewSurfaceCfg(diffuse_color=tuple(args_cli.ghost_color), opacity=opacity)
-    sim_utils.spawn_preview_surface(material_path, material_cfg)
+    with sim_utils.use_stage(stage):
+        sim_utils.spawn_preview_surface(material_path, material_cfg)
     # The direct children of the ghost env's prim are its assets, e.g. /World/envs/env_1/Robot, .../Object, .../Table
     for child in stage.GetPrimAtPath(f"{env.scene.env_ns}/env_{GHOST_ENV}").GetChildren():
         path = child.GetPath().pathString
@@ -649,7 +641,14 @@ def main() -> None:
     # ---- The environment: the recording's task, played back without physics ----
     # Without a ghost there is nothing to put next to the recording, so the layout is always "overlay" (one env)
     layout = args_cli.layout if args_cli.ghost else "overlay"
-    env_cfg = parse_env_cfg(task, device=args_cli.device, num_envs=2 if args_cli.ghost else 1)
+    # Native PhysX Fabric can leave Kit showing stale poses when replay writes states without stepping physics.
+    # Disabling it lets Kit's visualizer publish the current rigid-body transforms itself.
+    env_cfg = parse_env_cfg(
+        task,
+        device=args_cli.device,
+        num_envs=2 if args_cli.ghost else 1,
+        use_fabric=False if args_cli.renderer == "kit" else None,
+    )
     # overlay: both envs at the same place. side_by_side: Isaac Lab spreads the envs on a grid with this spacing
     env_cfg.scene.env_spacing = SIDE_BY_SIDE_SPACING if layout == "side_by_side" else 0.0
     env_cfg.recorders = {}  # playback must not record a new dataset
@@ -663,14 +662,26 @@ def main() -> None:
         disable_debug_markers(env_cfg)
         if args_cli.renderer == "kit":
             apply_rtx_settings()
+            if args_cli.ghost:
+                from isaaclab.managers import EventTermCfg
+
+                # Author the ghost material before Kit binds the rigid-body transforms in Fabric.
+                env_cfg.scene.replicate_physics = False  # required for USD edits in a prestartup event
+                term = EventTermCfg(func=_style_ghost_env_kit, mode="prestartup", params={"ghost_assets": ghost_assets})
+                if env_cfg.events is None:
+                    env_cfg.events = {}
+                if isinstance(env_cfg.events, dict):
+                    env_cfg.events["style_playback_ghost"] = term
+                else:
+                    env_cfg.events.style_playback_ghost = term
         env = gym.make(task, cfg=env_cfg).unwrapped
         env.reset()
         env.sim.render()  # first render, so that the visualizer exists and has built its view of the scene
         visualizer = next(v for v in env.sim.visualizers if hasattr(v, "render_rgb_array"))
         # The task's own viewer settings may override the camera of the config above, so set it once more
         visualizer.set_camera_view(eye, lookat)
-        if args_cli.ghost:
-            style_ghost_env(visualizer, env, ghost_assets)
+        if args_cli.ghost and args_cli.renderer == "newton":
+            _style_ghost_env_newton(visualizer, env, ghost_assets)
 
         # Timing. data_fps: recorded steps per second (step_dt = sim dt x decimation = time between recorded rows).
         # Every video frame advances the episode by rows_per_frame recorded steps, e.g. 0.25 at --speed 0.25.
