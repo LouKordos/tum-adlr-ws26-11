@@ -26,6 +26,7 @@ from adlr_rwm.evaluation import (
     figure_to_array,
     logstd_bounds,
     mse_and_variance_over_forecast_steps,
+    pick_rollout_scenarios,
     rollout_figure,
 )
 from adlr_rwm.evaluation.plots import (
@@ -46,22 +47,26 @@ def hms(seconds: float) -> timedelta:
     return timedelta(seconds=int(seconds))
 
 
-def wandb_keys(split: str, metrics: dict[str, float]) -> dict[str, float]:
+def wandb_keys(split: str, metrics: dict[str, float], scope: str | None = None) -> dict[str, float]:
     """Group evaluation scalars by split and put horizon statistics in their own sections."""
+    prefix = f"{scope}/" if scope else f"{split}_"
     logged = {}
     for key, value in metrics.items():
+        # Scoped evaluations show per-step values in horizon plots to avoid hundreds of separate panels.
+        if scope and (key.startswith("mse_step_") or "_error_spearman_step_" in key):
+            continue
         if key.startswith("mse_step_"):
-            logged[f"{split}_mse_by_forecast_step/{key}"] = value
+            logged[f"{prefix}mse_by_forecast_step/{key}"] = value
         elif key == "mse_growth" or key.startswith("mse_growth_"):
             if math.isfinite(value):
                 group = "all_states" if key == "mse_growth" else key.removeprefix("mse_growth_")
-                logged[f"{split}_mse_growth_over_horizon/{group}"] = value
+                logged[f"{prefix}mse_growth_over_horizon/{group}"] = value
         elif "_error_spearman_step_" in key:
             if math.isfinite(value):
                 name = key.replace("_error_spearman_", "_", 1)
-                logged[f"{split}_uncertainty_error_spearman_by_forecast_step/{name}"] = value
+                logged[f"{prefix}uncertainty_error_spearman_by_forecast_step/{name}"] = value
         else:
-            logged[f"{split}/{key}"] = value
+            logged[f"{scope or split}/{key}"] = value
     return logged
 
 
@@ -194,10 +199,12 @@ def main(cfg: DictConfig) -> None:
         log.info("Monte Carlo evaluations: %d windows x %d particles", len(sampled_windows[0]), num_particles)
     # Keep the examples fixed across evals. Video replays the first plotted window from each scenario.
     plots = tr.logging.rollout_plots
+    val_set = eval_sets["val"]
     rollout_windows, playback_windows = {}, {}
+    validation_pool = None
     if plots.pool_windows and (plots.num_windows or video.enabled):
-        val_set = eval_sets["val"]
-        pool_indices, (states, actions) = load_random_windows(val_set, plots.pool_windows)
+        pool_indices, validation_pool = load_random_windows(val_set, plots.pool_windows)
+        states, actions = validation_pool
         scenarios = rollout_scenario_indices(states, field_slices, max(1, plots.num_windows), wm.history_horizon)
         if plots.num_windows:
             rollout_windows = {name: (states[chosen], actions[chosen]) for name, chosen in scenarios.items()}
@@ -247,7 +254,60 @@ def main(cfg: DictConfig) -> None:
         return path
 
     last_eval_step = None
-    mse_history = []  # (training step, MSE per forecast step by state field)
+    mse_history = []  # Training step and MSE curves for the main validation history panel.
+
+    def forecast_logs(metrics, curves, particle_windows, scope=None):
+        """Produce the same forecast panels for aggregate validation and scenario diagnostics."""
+        model_step = metrics["checkpoint_step"] if scope else step
+        history = [(model_step, {group: curve["mse"] for group, curve in curves.items()})]
+        if scope is None:
+            mse_history.extend(history)
+            history = mse_history
+        prefix = f"{scope}/" if scope else "val_"
+        logged = wandb_keys("val", metrics, scope)
+        charts = mse_over_forecast_steps(history)
+        charts |= mse_growth_over_forecast_steps(curves, model_step)
+        charts["uncertainty_error_spearman_by_forecast_step/over_horizon"] = (
+            uncertainty_error_spearman_over_forecast_steps(curves["all"], model_step)
+        )
+        if particle_windows is not None:
+            state, action = particle_windows
+            steps = state.shape[1] - wm.history_horizon
+            sampled, sampled_curves = evaluate_sampled(
+                model, state, action, normalize, num_particles, field_slices, steps=steps
+            )
+            source = f"{num_particles} particles x {len(state)} windows"
+            charts |= mse_and_variance_over_forecast_steps(sampled_curves, model_step, source)
+            charts |= coverage_over_forecast_steps(sampled_curves, model_step, source)
+            predictive_nll = sampled.pop("predictive_nll", None)
+            if predictive_nll is not None:
+                nll = sampled_curves["all"]["predictive_nll"]
+                logged[f"{prefix}sampled_predictive_nll/mean"] = predictive_nll
+                charts["sampled_predictive_nll/over_horizon"] = predictive_nll_over_forecast_steps(
+                    nll, model_step, source
+                )
+            logged |= {f"{prefix}sampled_forecast_calibration/{key}": value for key, value in sampled.items()}
+        else:
+            charts |= mse_and_variance_over_forecast_steps(curves, model_step, "forecast(): single-step variance")
+        logged |= {f"{prefix}{name}": chart for name, chart in charts.items()}
+        return logged
+
+    def window_forecast_logs(scope, windows, model_step):
+        """Evaluate fixed holdout windows without the training loss, which requires the training horizon."""
+        state, action = windows
+        batch_size = tr.dataloader.batch_size
+        if tr.limit_batches is not None:
+            limit = tr.limit_batches * batch_size
+            state, action = state[:limit], action[:limit]
+        batches = (
+            {"state": s, "action": a} for s, a in zip(state.split(batch_size), action.split(batch_size), strict=True)
+        )
+        steps = state.shape[1] - wm.history_horizon
+        metrics, curves = evaluate(model, batches, normalize, tr.loss.type, loss_weights, field_slices, steps=steps)
+        metrics["windows"] = len(state)
+        metrics["checkpoint_step"] = model_step
+        particle_windows = (state, action) if sampled_eval.windows else None
+        return forecast_logs(metrics, curves, particle_windows, scope)
 
     def validate() -> float:
         """Save and log the validation results. Returns the time it took."""
@@ -258,28 +318,7 @@ def main(cfg: DictConfig) -> None:
         checkpoint = save_checkpoint(
             f"eval_step_{step:06d}.pt", training_state=False, val=val, rollout_windows=playback_windows
         )
-        mse_history.append((step, {group: curve["mse"] for group, curve in curves.items()}))
-        logged = wandb_keys("val", val)
-        charts = mse_over_forecast_steps(mse_history)
-        charts |= mse_growth_over_forecast_steps(curves, step)
-        charts["uncertainty_error_spearman_by_forecast_step/over_horizon"] = (
-            uncertainty_error_spearman_over_forecast_steps(curves["all"], step)
-        )
-        if sampled_windows is not None:
-            sampled, sampled_curves = evaluate_sampled(model, *sampled_windows, normalize, num_particles, field_slices)
-            source = f"{num_particles} particles x {len(sampled_windows[0])} windows"
-            charts |= mse_and_variance_over_forecast_steps(sampled_curves, step, source)
-            charts |= coverage_over_forecast_steps(sampled_curves, step, source)
-            predictive_nll = sampled.pop("predictive_nll", None)
-            if predictive_nll is not None:
-                logged["val_sampled_predictive_nll/mean"] = predictive_nll
-                charts["sampled_predictive_nll/over_horizon"] = predictive_nll_over_forecast_steps(
-                    sampled_curves["all"]["predictive_nll"], step, source
-                )
-            logged |= {f"val_sampled_forecast_calibration/{key}": value for key, value in sampled.items()}
-        else:
-            charts |= mse_and_variance_over_forecast_steps(curves, step, "forecast(): single-step variance")
-        logged |= {f"val_{name}": chart for name, chart in charts.items()}
+        logged = forecast_logs(val, curves, sampled_windows)
         logged["epoch"] = epoch
         particles = plots.particles_per_head * wm.ensemble_size
         for scenario, windows in rollout_windows.items():
@@ -310,7 +349,8 @@ def main(cfg: DictConfig) -> None:
         steps = " ".join(f"{val[f'mse_step_{k + 1}']:.3g}" for k in range(wm.forecast_horizon))
         fields = " ".join(f"{name} {val[f'mse_{name}']:.3g}" for name in field_slices)
         if sampled_windows is not None:
-            fields += f" | coverage ±1σ {sampled['coverage_1sigma']:.0%} ±2σ {sampled['coverage_2sigma']:.0%}"
+            coverage = "val_sampled_forecast_calibration"
+            fields += f" | coverage ±1σ {logged[f'{coverage}/coverage_1sigma']:.0%} ±2σ {logged[f'{coverage}/coverage_2sigma']:.0%}"
         last_step = wm.forecast_horizon
         epistemic_rho = val[f"epistemic_error_spearman_step_{last_step}"]
         log.info(
@@ -381,14 +421,29 @@ def main(cfg: DictConfig) -> None:
             save_checkpoint(f"epoch_{epoch:04d}.pt")
         window_start += time.perf_counter() - pause_start
 
-    # Test once, with the selected checkpoint. Never use it for decisions.
+    # Evaluate scenarios once after training, with the same selected model used for the test split.
     checkpoint = run_dir / ("best.pt" if (run_dir / "best.pt").exists() else "last.pt")
-    model.load_state_dict(torch.load(checkpoint, map_location=device)["model"])
+    selected = torch.load(checkpoint, map_location="cpu")
+    model.load_state_dict(selected["model"])
+    selected_step = selected["step"]
+    del selected
+    scenario_logged = {}
+    scenario_limit = tr.logging.scenario_eval_windows
+    if scenario_limit and plots.pool_windows:
+        if validation_pool is None:
+            _, validation_pool = load_random_windows(val_set, plots.pool_windows)
+        for name, windows in pick_rollout_scenarios(
+            *validation_pool, field_slices, scenario_limit, wm.history_horizon
+        ).items():
+            scenario_logged |= window_forecast_logs(f"val_scenario_{name}", windows, selected_step)
+
+    # Test once, with the selected checkpoint. Never use it for decisions.
     test, _ = evaluate(
         model, islice(loaders["test"], tr.limit_batches), normalize, tr.loss.type, loss_weights, field_slices
     )
-    run.log(wandb_keys("test", test), step=step)
-    run.summary.update(wandb_keys("test", test))
+    test_logged = wandb_keys("test", test)
+    run.log({**test_logged, **scenario_logged}, step=step)
+    run.summary.update(test_logged)
     log.info(
         f"{tr.loss.type} seed {cfg.seed} | test ({checkpoint.name}) | loss {test['loss']:.4g} | mse {test['mse']:.4g}"
     )

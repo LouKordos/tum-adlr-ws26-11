@@ -66,7 +66,7 @@ def logstd_bounds(model, field_slices: dict[str, slice]) -> dict[str, float]:
 
 @torch.no_grad()
 def evaluate(
-    model, batches, normalize, loss_type: str, loss_weights, field_slices: dict[str, slice]
+    model, batches, normalize, loss_type: str, loss_weights, field_slices: dict[str, slice], *, steps: int | None = None
 ) -> tuple[dict[str, float], dict[str, dict[str, list[float]]]]:
     """Mean metrics over batches, and curves over the forecast horizon.
 
@@ -76,7 +76,14 @@ def evaluate(
     + epistemic_var is the predicted variance of a single step: forecast() feeds back the mean, so it doesn't include
     the uncertainty accumulated over the rollout (that is evaluate_sampled()).
     The "all" group also has Spearman correlations of uncertainty with per-window MSE at each forecast step.
+    An explicit ``steps`` computes forecast metrics only. The training loss requires its original horizon.
     """
+    forecast_steps = model.forecast_horizon if steps is None else steps
+    if forecast_steps <= 0:
+        raise ValueError("Forecast steps must be positive")
+    horizon_args = {} if steps is None else {"steps": steps}
+    history = model.history_horizon
+    end = history + forecast_steps
     model.eval()
     sums, sq_err, n = defaultdict(float), 0.0, 0
     window_err, aleatoric, epistemic = [], [], []
@@ -85,12 +92,17 @@ def evaluate(
     with fixed_rng(model.device):
         for batch in batches:
             state, action = normalize(batch)
-            terms = dict(zip(LOSS_TERMS, model.compute_loss(state, action, None, None, None, loss_type=loss_type)))
-            sums["loss"] += sum(weight * terms[name] for name, weight in loss_weights.items()) * len(state)
-            for name in loss_weights:
-                sums[f"{name}_loss"] += terms[name] * len(state)
-            forecast = model.forecast(state, action)
-            err = (forecast.mean - state[:, model.history_horizon :]).square()  # [batch, forecast step, state dim]
+            if state.shape[1] < end:
+                raise ValueError(
+                    f"Evaluating {forecast_steps} forecast steps requires {end} recorded states per window"
+                )
+            if steps is None:
+                terms = dict(zip(LOSS_TERMS, model.compute_loss(state, action, None, None, None, loss_type=loss_type)))
+                sums["loss"] += sum(weight * terms[name] for name, weight in loss_weights.items()) * len(state)
+                for name in loss_weights:
+                    sums[f"{name}_loss"] += terms[name] * len(state)
+            forecast = model.forecast(state, action, **horizon_args)
+            err = (forecast.mean - state[:, history:end]).square()  # [batch, forecast step, state dim]
             sq_err = sq_err + err.sum(dim=0)
             window_err.append(err.mean(dim=-1))
             aleatoric.append(forecast.aleatoric)
@@ -130,7 +142,7 @@ def evaluate(
 
 @torch.no_grad()
 def evaluate_sampled(
-    model, state, action, normalize, num_particles: int, field_slices: dict[str, slice]
+    model, state, action, normalize, num_particles: int, field_slices: dict[str, slice], *, steps: int | None = None
 ) -> tuple[dict[str, float], dict[str, dict[str, list[float]]]]:
     """Calibration of the uncertainty propagated over the rollout, from Monte Carlo rollouts (sample_forecast).
 
@@ -146,21 +158,31 @@ def evaluate_sampled(
     Predictive NLL, when available, scores the full state vector in nats. Its curve is averaged over windows and
     stored under "all", and its scalar metric also averages over forecast steps.
     """
+    forecast_steps = model.forecast_horizon if steps is None else steps
+    if forecast_steps <= 0:
+        raise ValueError("Forecast steps must be positive")
+    horizon_args = {} if steps is None else {"steps": steps}
+    history = model.history_horizon
+    end = history + forecast_steps
+    if state.shape[1] < end:
+        raise ValueError(f"Evaluating {forecast_steps} forecast steps requires {end} recorded states per window")
     model.eval()
     sums = defaultdict(float)  # each [forecast step, state dim], summed over windows
     nll_sum = None  # [forecast step], summed over windows
-    chunk = max(1, MAX_PARTICLE_ROWS // num_particles)
+    # Retained particle trajectories grow with the number of forecast steps.
+    particle_rows = MAX_PARTICLE_ROWS * model.forecast_horizon // max(forecast_steps, model.forecast_horizon)
+    chunk = max(1, particle_rows // num_particles)
     with fixed_rng(model.device):
         for start in range(0, len(state), chunk):
             x_state, x_action = normalize(
                 {"state": state[start : start + chunk], "action": action[start : start + chunk]}
             )
-            forecast = model.sample_forecast(x_state, x_action, num_particles, score_targets=True)
+            forecast = model.sample_forecast(x_state, x_action, num_particles, score_targets=True, **horizon_args)
             nll = forecast.predictive_nll
             if nll is not None:
                 batch_nll = nll.sum(dim=0)
                 nll_sum = batch_nll if nll_sum is None else nll_sum + batch_nll
-            err = (forecast.mean - x_state[:, model.history_horizon :]).square()
+            err = (forecast.mean - x_state[:, history:end]).square()
             sums["mse"] = sums["mse"] + err.sum(dim=0)
             for name in ("variance", "aleatoric_var", "epistemic_var"):
                 sums[name] = sums[name] + getattr(forecast, "var" if name == "variance" else name).sum(dim=0)

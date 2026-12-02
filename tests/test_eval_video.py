@@ -95,6 +95,10 @@ def record_log(self, data, step=None, **kwargs):
         row['predictive_nll'] = data.get('val_sampled_predictive_nll/mean')
         row['spearman'] = {key: value for key, value in data.items()
                            if '_uncertainty_error_spearman_by_forecast_step/' in key and isinstance(value, float)}
+        row['holdout_windows'] = {key: value for key, value in data.items()
+                                  if ('_long_' in key or '_scenario_' in key) and key.endswith('/windows')}
+        row['holdout_scalars'] = {key: value for key, value in data.items()
+                                  if ('_long_' in key or '_scenario_' in key) and isinstance(value, (int, float))}
         with Path(os.environ['TEST_LOG']).open('a') as file:
             file.write(json.dumps(row) + '\\n')
 
@@ -164,6 +168,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             "logging.log_interval=1",
             f"logging.sampled_eval.windows={4 if media_error else 0}",
             "logging.sampled_eval.particles_per_head=2",
+            "logging.scenario_eval_windows=6",
             "logging.rollout_plots.num_windows=2",
             "logging.rollout_plots.pool_windows=16",
             "logging.rollout_plots.particles_per_head=2",
@@ -213,6 +218,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
     assert all(row["calibration"] == media_error and row["per_step"] for row in val_rows.values())
     assert all((row["predictive_nll"] is not None) == media_error for row in val_rows.values())
+    assert all(not row["holdout_windows"] for row in val_rows.values())
     kinds = ("aleatoric", "epistemic") if media_error else ("epistemic",)
     for row in history:
         split_name = "val" if "val/mse" in row else "test"
@@ -221,6 +227,14 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             for kind in kinds
             for step in (1, 2)
         }
+    post_training = next(row for row in history if "test/mse" in row)
+    scopes = [(f"val_scenario_{scenario}", 2) for scenario in scenarios]
+    assert post_training["holdout_windows"].keys() == {f"{scope}/windows" for scope, _ in scopes}
+    best_step = torch.load(run_dir / "best.pt", map_location="cpu")["step"]
+    assert not any("_by_forecast_step/" in key for key in post_training["holdout_scalars"])
+    for scope, _ in scopes:
+        assert f"{scope}/mse" in post_training["holdout_scalars"]
+        assert post_training["holdout_scalars"][f"{scope}/checkpoint_step"] == best_step
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
@@ -237,7 +251,16 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         assert len(media_clips) == len(scenarios)
         assert all(media_clip.read_bytes() == clips[0].read_bytes() for media_clip in media_clips)
     probe = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=width,height,r_frame_rate", "-of", "json", str(clips[0])],
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width,height,r_frame_rate",
+            "-of",
+            "json",
+            str(clips[0]),
+        ],
         text=True,
         timeout=10,
     )
@@ -313,6 +336,29 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         nll_curve = json.loads(nll_path.read_text())["data"][0]["y"]
         assert len(nll_curve) == 2 and np.isfinite(nll_curve).all()
         assert val_rows[3]["predictive_nll"] == pytest.approx(np.mean(nll_curve))
+    assert {path.name for path in plotly.iterdir() if "_scenario_" in path.name or "_long_" in path.name} == {
+        scope for scope, _ in scopes
+    }
+    for scope, steps in scopes:
+        assert list((plotly / scope).rglob("*_3_*.plotly.json"))
+        assert not list((plotly / scope).rglob("*_2_*.plotly.json"))
+
+        def read_curve(name, scope=scope, steps=steps):
+            path = next(plotly.glob(f"{scope}/{name}_3_*.plotly.json"))
+            traces = json.loads(path.read_text())["data"]
+            if name.startswith("forecast_mse_over_horizon/"):
+                assert [trace["name"] for trace in traces] == [f"Step {best_step}"]
+            trace = traces[0]
+            assert trace["x"] == list(range(1, steps + 1))
+            return trace["y"]
+
+        read_curve("forecast_mse_over_horizon/robot_joint_position")
+        read_curve("mse_growth_over_horizon/growth_curves")
+        read_curve("uncertainty_error_spearman_by_forecast_step/over_horizon")
+        read_curve("forecast_calibration_over_horizon/mse_vs_variance")
+        if media_error:
+            read_curve("forecast_calibration_over_horizon/coverage_1sigma")
+            read_curve("sampled_predictive_nll/over_horizon")
     for field in ["all_states", *validation.state_field_slices]:
         chart_path = next(plotly.glob(f"val_forecast_mse_over_horizon/{field}_3_*.plotly.json"))
         chart = json.loads(chart_path.read_text())

@@ -60,11 +60,12 @@ logging:
   eval_interval: 500         # optimizer steps, plus once after the last step (0 = only then)
   eval_windows: 50000         # fixed random subset of the val windows (~370k) used by every evaluation (null = all)
   sampled_eval:               # Monte Carlo rollouts (sample_forecast): calibration of the uncertainty propagated over the rollout
-    windows: 2048             # fixed random subset of the eval windows above (0 = off: calibration charts from forecast())
+    windows: 2048             # fixed subset for periodic validation (0 = disable sampled eval at all scopes)
     particles_per_head: 12    # particles per window = particles_per_head * ensemble_size
+  scenario_eval_windows: 128  # maximum windows per scenario in post-training validation (0 = off)
   rollout_plots:              # example val windows plotted at every evaluation to compare ground truth, prediction, and sigma bands
     num_windows: 3            # per scenario: lift_off, in_motion, impact, random (see pick_rollout_scenarios). 0 = off
-    pool_windows: 2048        # random eval windows the examples are drawn from (about one per val episode)
+    pool_windows: 2048        # pool for short-horizon scenario metrics, trajectory plots and videos
     particles_per_head: 200   # more than sampled_eval because the CI bands of a single window are obv not averaged over windows
     trajectories: 5           # number of randomly drawn particles plotted as lines
     dpi: 200                  # resolution: 3 windows x 4 dims = 3200x1440 px, about 650 kB per scenario and evaluation

@@ -20,7 +20,7 @@ IMPACT_QUANTILE = 0.97  # impact: the 3% of windows with the largest one-step ve
 def pick_rollout_scenarios(
     state, action, field_slices: dict[str, slice], num_windows: int, history_horizon: int
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-    """Example windows for the rollout plots: {scenario: (state, action)}, up to num_windows each."""
+    """Fixed scenario windows for evaluation or plotting, up to num_windows each."""
     return {
         scenario: (state[chosen], action[chosen])
         for scenario, chosen in rollout_scenario_indices(state, field_slices, num_windows, history_horizon).items()
@@ -30,7 +30,7 @@ def pick_rollout_scenarios(
 def rollout_scenario_indices(
     state, field_slices: dict[str, slice], num_windows: int, history_horizon: int
 ) -> dict[str, torch.Tensor]:
-    """Indices of example windows in the scenario pool, shared by rollout plots and videos.
+    """Indices in the scenario pool, shared by evaluation, rollout plots and videos.
 
     Drawn at random (fixed seed) from the windows that qualify for a scenario, not the most extreme ones, so they are
     typical for it. state: a pool of raw (unnormalized) windows [windows, H + F, dim], e.g. random val windows.
@@ -156,11 +156,11 @@ def _state_label(group: str) -> str:
 
 
 def mse_over_forecast_steps(history: list[tuple[int, dict[str, list[float]]]]) -> dict[str, wandb.Plotly]:
-    """Validation MSE for every evaluation so far, averaged over the components of each named state field."""
+    """MSE for every evaluation so far, averaged over the components of each named state field."""
     return {
         f"forecast_mse_over_horizon/{'all_states' if group == 'all' else group}": _horizon_chart(
             {f"Step {step:,}": curves[group] for step, curves in history},
-            f"Validation MSE over the forecast horizon · {_state_label(group)}",
+            f"MSE over the forecast horizon · {_state_label(group)}",
             "MSE (normalized states)",
             log_scale=True,
         )
@@ -169,7 +169,7 @@ def mse_over_forecast_steps(history: list[tuple[int, dict[str, list[float]]]]) -
 
 
 def mse_growth_over_forecast_steps(curves: dict[str, dict[str, list[float]]], step: int) -> dict[str, wandb.Plotly]:
-    """Compare how quickly validation error changes from its first-step value across state fields."""
+    """Compare how quickly forecast error changes from its first-step value across state fields."""
     series = {}
     for group, curve in curves.items():
         growth = relative_mse(curve["mse"])
@@ -179,7 +179,7 @@ def mse_growth_over_forecast_steps(curves: dict[str, dict[str, list[float]]], st
         return {}
     return {
         "mse_growth_over_horizon/growth_curves": _horizon_chart(
-            series, f"Validation MSE growth by state field · Step {step:,}", "MSE ÷ step-1 MSE"
+            series, f"MSE growth by state field · Step {step:,}", "MSE ÷ step-1 MSE"
         )
     }
 
