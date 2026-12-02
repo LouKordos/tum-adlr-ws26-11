@@ -73,6 +73,10 @@ logging:
       - [object_root_velocity, 2, object z velocity (m/s)]
       - [robot_joint_position, 1, joint 2 (rad)]
       - [robot_joint_position, 7, finger (m)]
+  rollout_video:             # 720p, 30 fps ghost replay of one fixed validation episode
+    enabled: true
+    renderer: auto           # auto tries Kit RTX and falls back to Newton if Kit cannot render
+    timeout_seconds: 180     # shared budget for waiting for a render slot and running the renderer
   watch_interval: 500        # gradient histograms in wandb every N steps (0 = off)
   wandb:
     enabled: true
@@ -83,7 +87,7 @@ logging:
     group: null               # same group for runs that only differ in the seed so that wandb shows mean/std
     tags: []
 
-# Saved in the run directory (outputs/<date>/<time>) next to config.yaml and split.json
+# Saved in the run directory next to config.yaml and split.json. Every eval also retains a playback checkpoint.
 checkpoint:
   interval: 2                # epochs, in addition to last.pt
   keep_best: true             # also keep best.pt, the checkpoint with the lowest val `best_metric`

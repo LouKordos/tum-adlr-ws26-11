@@ -591,7 +591,9 @@ class Mp4Writer:
     def close(self) -> None:
         if self.process is not None:
             self.process.stdin.close()  # end of input: ffmpeg finishes the file and exits
-            self.process.wait()
+            status = self.process.wait()
+            if status:
+                raise subprocess.CalledProcessError(status, self.process.args)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -621,7 +623,13 @@ def main() -> None:
 
     # Load the episodes with the training dataset class, so the model gets exactly the inputs it was trained on
     # (same state fields in the same order, same quaternion sign fix). H and F only matter for its window index here.
-    dataset = RWMDataset(recording, H, F, included_episodes=episode_ids, preload=True)
+    training_dataset = checkpoint["config"]["world_model"]["training"]["dataset"]
+    preprocessing = {
+        key: training_dataset[key]
+        for key in ("state_fields", "action_field", "quaternion_slices")
+        if key in training_dataset
+    }
+    dataset = RWMDataset(recording, H, F, included_episodes=episode_ids, preload=True, **preprocessing)
     state_fields = dataset.state_fields
     # Which assets the model predicts, e.g. {"robot", "object"} (the asset name is the 3rd part of each field)
     ghost_assets = {field.split("/")[2] for field in state_fields}
@@ -699,6 +707,10 @@ def main() -> None:
                 try:
                     num_frames = math.floor((info.length - 1) / rows_per_frame) + 1  # the last frame shows the last row
                     for frame in range(num_frames):
+                        if not visualizer.is_running():
+                            if args_cli.window:
+                                raise KeyboardInterrupt
+                            raise RuntimeError(f"Visualizer stopped at frame {frame} of {num_frames}")
                         image = render_frame(env, visualizer, env_states, frame * rows_per_frame)
                         if frame == 0 and not image.any():
                             # A completely black image means the renderer isn't working, e.g. RTX on a GPU without
@@ -713,9 +725,9 @@ def main() -> None:
                             )
                             raise SystemExit(1)
                         writer.write(image)
-                        if not visualizer.is_running():  # viewer window was closed
-                            raise KeyboardInterrupt
                 except KeyboardInterrupt:
+                    if not args_cli.window:
+                        raise
                     print("[INFO] Viewer closed, stopping.")
                     break
                 finally:

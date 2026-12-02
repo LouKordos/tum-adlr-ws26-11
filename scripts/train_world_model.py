@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import random
+import tempfile
 import time
 from collections import defaultdict
 from datetime import timedelta
@@ -29,6 +30,7 @@ from adlr_rwm.evaluation import (
     pick_rollout_scenarios,
     rollout_figure,
 )
+from adlr_rwm.evaluation.video import render_evaluation_video
 from adlr_rwm.models import LOSS_TERMS, SystemDynamicsEnsemble
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +49,17 @@ def wandb_keys(split: str, metrics: dict[str, float]) -> dict[str, float]:
     }
 
 
+def log_validation(run, metrics: dict, step: int, clip: Path | None, episode: str | None) -> None:
+    if clip is not None:
+        try:
+            video = wandb.Video(clip, caption=f"Validation step {step}, {episode}")
+            run.log({**metrics, "val_rollouts/video": video}, step=step)
+            return
+        except (OSError, ValueError, wandb.errors.Error) as exc:
+            log.warning("Could not log validation video %s to W&B: %s", clip, exc)
+    run.log(metrics, step=step)
+
+
 @hydra.main(config_path="../src/adlr_rwm/configs", config_name="config")
 def main(cfg: DictConfig) -> None:
     wm = cfg.world_model
@@ -55,6 +68,12 @@ def main(cfg: DictConfig) -> None:
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     device = torch.device(wm.device)
+    video = tr.logging.rollout_video
+    if video.enabled:
+        if video.renderer not in {"auto", "kit", "newton"}:
+            raise ValueError(f"Invalid rollout video renderer: {video.renderer}")
+        if not math.isfinite(video.timeout_seconds) or video.timeout_seconds <= 0:
+            raise ValueError("The rollout video timeout must be a positive number of seconds")
 
     data_dir = Path(tr.dataset.data_dir)
     data_dir = data_dir if data_dir.is_absolute() else REPO_ROOT / data_dir
@@ -68,6 +87,8 @@ def main(cfg: DictConfig) -> None:
         for name, ids in split.items()
     }
     train_set = datasets["train"]
+    # The validation dataset has already filtered out episodes too short to forecast.
+    video_episode = datasets["val"]._episodes[0].demo if video.enabled else None
     for name, dataset in datasets.items():
         log.info("%-5s: %6d episodes, %8d windows", name, len(split[name]), len(dataset))
 
@@ -190,25 +211,33 @@ def main(cfg: DictConfig) -> None:
     step, epoch, best, start = 0, 0, math.inf, time.perf_counter()
     log.info(f"{run.name}: {wm.num_parameters / 1e6:.2f}M parameters, {steps_per_epoch} steps/epoch, run dir {run_dir}")
 
-    def save_checkpoint(name: str, **extra) -> None:
-        state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict()}
+    def save_checkpoint(name: str, *, training_state: bool = True, **extra) -> Path:
+        state = {"model": model.state_dict()}
+        if training_state:
+            state.update(optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict())
         # the model only understands normalized data
         normalization = {key: (mean.cpu(), std.cpu()) for key, (mean, std) in stats.items()}
         config = OmegaConf.to_container(cfg, resolve=True)
-        torch.save(
-            {**state, "normalization": normalization, "config": config, "epoch": epoch, "step": step, **extra},
-            run_dir / name,
-        )
+        path = run_dir / name
+        with tempfile.TemporaryDirectory(dir=run_dir) as staging_dir:
+            staged = Path(staging_dir) / name
+            torch.save(
+                {**state, "normalization": normalization, "config": config, "epoch": epoch, "step": step, **extra},
+                staged,
+            )
+            staged.replace(path)
+        return path
 
     last_eval_step = None
     mse_curves = []  # (training step, val MSE per forecast step) of every evaluation, for the horizon chart
 
     def validate() -> float:
-        """Evaluate on the val windows, log the metrics and keep the best checkpoint. Returns the time it took."""
+        """Save and log the validation results. Returns the time it took."""
         nonlocal best, last_eval_step
         eval_start = time.perf_counter()
         val_batches = islice(loaders["val"], tr.limit_batches)
         val, curves = evaluate(model, val_batches, normalize, tr.loss.type, loss_weights, field_slices)
+        checkpoint = save_checkpoint(f"eval_step_{step:06d}.pt", training_state=False, val=val)
         mse_curves.append((step, curves["all"]["mse"]))
         logged = wandb_keys("val", val)
         if sampled_windows is not None:
@@ -227,7 +256,6 @@ def main(cfg: DictConfig) -> None:
             fig = rollout_figure(model, *windows, normalize, stats, field_slices, *settings)
             caption = f"step {step}, {scenario}. Bands: ±1σ/±2σ over {particles} sampled rollouts (sample_forecast)"
             logged[f"val_rollouts/{scenario}"] = wandb.Image(figure_to_array(fig), caption=caption)
-        run.log(logged, step=step)
         is_best = val[tr.checkpoint.best_metric] < best
         if is_best:
             best = val[tr.checkpoint.best_metric]
@@ -236,6 +264,18 @@ def main(cfg: DictConfig) -> None:
             )
             if tr.checkpoint.keep_best:
                 save_checkpoint("best.pt", val=val)
+        clip = None
+        if video_episode is not None:
+            clip = render_evaluation_video(
+                REPO_ROOT / "scripts" / "visualize_world_model.py",
+                checkpoint,
+                run_dir / "videos" / f"step_{step:06d}",
+                episode=video_episode,
+                device=device,
+                renderer=video.renderer,
+                timeout_seconds=video.timeout_seconds,
+            )
+        log_validation(run, logged, step, clip, video_episode)
         steps = " ".join(f"{val[f'mse_step_{k + 1}']:.3g}" for k in range(wm.forecast_horizon))
         fields = " ".join(f"{name} {val[f'mse_{name}']:.3g}" for name in field_slices)
         if sampled_windows is not None:

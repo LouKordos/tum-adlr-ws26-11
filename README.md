@@ -32,6 +32,14 @@ Building on the findings of the original paper, we will investigate two approach
 
 As a potential extension, we plan to investigate how the learned world model responds to obstacles when their locations are provided as input, and evaluate the resulting effects on the downstream optimization of the policy.
 
+## Validation videos
+
+Each validation saves an `eval_step_*.pt` playback checkpoint with the evaluated model, its normalization statistics, and the validation metrics. The training checkpoints `last.pt` and `best.pt` also store optimizer and scheduler state.
+
+Training renders the same eligible validation episode at every eval and logs a 720p, 30 fps ghost replay under `val_rollouts/video` at the matching W&B step. Clips and renderer logs are under `videos/step_*/` in the run directory. The default `auto` renderer tries headless Kit RTX first and reserves part of the timeout for Newton if Kit fails to render. Runs by the same user on the same host share one render slot to limit GPU memory contention. The time limit includes waiting for the slot. A failed render leaves the validation checkpoint and metrics available.
+
+Set `world_model.training.logging.rollout_video.enabled=false` to skip rendering. To choose a renderer explicitly, set `world_model.training.logging.rollout_video.renderer=kit` or `newton`. Rendering requires Isaac Lab and FFmpeg. Use distinct Hydra run directories for parallel training jobs. `just train` sets these per loss and seed within a sweep.
+
 ## References
 
 1. C. Li, A. Krause, and M. Hutter, “Robotic world model: A neural network simulator for robust policy optimization in robotics,” [arXiv:2501.10100](https://arxiv.org/abs/2501.10100), 2025.
