@@ -20,7 +20,7 @@ from torch.utils.data import DataLoader, Subset
 from adlr_rwm.data.dataset import DEFAULT_STATE_FIELDS, RWMDataset
 from adlr_rwm.data.split import make_split
 from adlr_rwm.evaluation import evaluate, pick_rollout_scenarios, video
-from adlr_rwm.evaluation.plots import mse_over_forecast_steps
+from adlr_rwm.evaluation.plots import mse_over_forecast_steps, rollout_scenario_indices
 from adlr_rwm.models import SystemDynamicsEnsemble
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +38,9 @@ parser.add_argument('--device', required=True)
 parser.add_argument('--mode', default='chunked')
 parser.add_argument('--renderer', required=True)
 parser.add_argument('--split', required=True)
-parser.add_argument('--eval_windows', action='store_true', required=True)
+selection = parser.add_mutually_exclusive_group(required=True)
+selection.add_argument('--eval_windows', action='store_true')
+selection.add_argument('--long_eval_windows', action='store_true')
 parser.add_argument('--output_dir', type=Path, required=True)
 parser.add_argument('--width', required=True, type=int)
 parser.add_argument('--height', required=True, type=int)
@@ -50,12 +52,16 @@ assert args.device == 'cpu' and args.mode == 'chunked'
 assert (args.width, args.height, args.fps) == (1280, 720, 30)
 print(args.renderer, args.checkpoint.name, flush=True)
 args.output_dir.mkdir(parents=True, exist_ok=True)
-windows = torch.load(args.checkpoint, map_location='cpu')['rollout_windows']
+checkpoint = torch.load(args.checkpoint, map_location='cpu')
+windows = checkpoint['long_rollout_windows' if args.long_eval_windows else 'rollout_windows']
+if args.long_eval_windows:
+    assert checkpoint['long_rollout_steps'] == 6
+    assert checkpoint['config']['world_model']['forecast_horizon'] == 2
 assert set(windows) == {'lift_off', 'in_motion', 'impact', 'random'}
 path = args.output_dir / 'random.mp4'
-if args.renderer == 'kit' and '000003' in args.checkpoint.name:
+if args.renderer == 'kit' and args.eval_windows and '000003' in args.checkpoint.name:
     raise SystemExit(0)  # Renderer shut down without a clip.
-if args.renderer == 'kit' or '000003' in args.checkpoint.name:
+if args.renderer == 'kit' or (args.eval_windows and '000003' in args.checkpoint.name):
     path.write_bytes(b'partial render')
     raise SystemExit(1)
 subprocess.run([
@@ -250,16 +256,30 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
     assert any("test/mse" in row for row in history)
     clips = list((run_dir / "videos").rglob("*.mp4"))
-    assert sorted(clip.stem for clip in clips) == scenarios
-    assert all(clip.parent.name == "step_000002" for clip in clips)
+    short_clips = [clip for clip in clips if clip.parent.name == "step_000002"]
+    long_clips = [clip for clip in clips if clip.parent.name == "long_6_steps"]
+    assert sorted(clip.stem for clip in short_clips) == scenarios
+    assert sorted(clip.stem for clip in long_clips) == (scenarios if media_error else [])
+    assert len(clips) == len(short_clips) + len(long_clips)
     assert (run_dir / "videos/step_000003/newton.log").exists()
     media_clips = list(run_dir.glob("wandb/offline-run-*/files/media/videos/**/*.mp4"))
     if media_error:
-        assert not media_clips
+        assert post_training["videos"] == scenarios
+        assert all(clip.parent.name == "val_long_6_steps_rollout_videos" for clip in media_clips)
         assert "could not copy the video into W&B media storage" in execution.stdout
+        saved = torch.load(next(run_dir.glob("eval_long_6_step_*.pt")), map_location="cpu")
+        best_state = torch.load(run_dir / "best.pt", map_location="cpu")
+        torch.testing.assert_close(saved["model"], best_state["model"])
+        assert saved["step"] == best_state["step"]
+        assert saved["long_rollout_steps"] == 6 and "optimizer" not in saved
+        assert sorted(saved["long_rollout_windows"]) == scenarios
+        for demo, start in saved["long_rollout_windows"].values():
+            assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 4
     else:
-        assert len(media_clips) == len(scenarios)
-        assert all(media_clip.read_bytes() == clips[0].read_bytes() for media_clip in media_clips)
+        assert not post_training["videos"]
+        assert not list(run_dir.glob("eval_long_*.pt"))
+    assert len(media_clips) == len(scenarios)
+    assert all(media_clip.read_bytes() == short_clips[0].read_bytes() for media_clip in media_clips)
     probe = subprocess.check_output(
         [
             "ffprobe",
@@ -269,7 +289,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             "stream=width,height,r_frame_rate",
             "-of",
             "json",
-            str(clips[0]),
+            str(short_clips[0]),
         ],
         text=True,
         timeout=10,
@@ -277,6 +297,28 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert json.loads(probe)["streams"][0] == {"width": 1280, "height": 720, "r_frame_rate": "30/1"}
 
     validation = RWMDataset(recording, 2, 2, included_episodes=split["val"])
+    if media_error:
+        long_validation = validation.with_forecast_horizon(6)
+        indices = torch.randperm(len(long_validation), generator=torch.Generator().manual_seed(0))[:16].sort().values
+        long_pool = [long_validation[int(index)] for index in indices]
+        states = torch.stack([window["state"] for window in long_pool])
+        actions = torch.stack([window["action"] for window in long_pool])
+        choices = rollout_scenario_indices(states, validation.state_field_slices, 6, 2)
+        assert saved["long_rollout_windows"] == {
+            name: long_validation.window_location(int(indices[chosen[0]])) for name, chosen in choices.items()
+        }
+        chosen = choices["random"]
+        state_mean, state_std = saved["normalization"]["state"]
+        action_mean, action_std = saved["normalization"]["action"]
+        actual = (states[chosen] - state_mean) / state_std
+        model = SystemDynamicsEnsemble(OmegaConf.create(saved["config"]["world_model"]))
+        model.load_state_dict(saved["model"])
+        model.eval()
+        with torch.no_grad():
+            predicted = model.forecast(actual, (actions[chosen] - action_mean) / action_std, steps=6).mean
+        assert post_training["holdout_scalars"]["val_long_6_steps_random/mse"] == pytest.approx(
+            (predicted - actual[:, 2:]).square().mean().item()
+        )
     val_indices = (
         torch.randperm(len(validation), generator=torch.Generator().manual_seed(0))[:17].sort().values.tolist()
     )

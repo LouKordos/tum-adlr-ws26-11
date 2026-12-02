@@ -101,6 +101,11 @@ selection.add_argument(
 selection.add_argument(
     "--eval_windows", action="store_true", help="Replay the named scenario windows saved in an eval checkpoint."
 )
+selection.add_argument(
+    "--long_eval_windows",
+    action="store_true",
+    help="Replay the checkpoint's long validation windows, with one continuous forecast per window.",
+)
 parser.add_argument("--num_episodes", type=int, default=4, help="Number of random episodes (default: 4).")
 parser.add_argument("--seed", type=int, default=0, help="Seed for picking the random episodes (default: 0).")
 parser.add_argument(
@@ -604,13 +609,21 @@ def main() -> None:
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     model, stats = load_world_model(checkpoint, args_cli.device)
     H, F = model.history_horizon, model.forecast_horizon
+    mode = args_cli.mode
 
     recording = find_recording(checkpoint)
     split = json.loads((run_dir / "split.json").read_text())
-    if args_cli.eval_windows:
-        windows = checkpoint.get("rollout_windows")
+    if args_cli.eval_windows or args_cli.long_eval_windows:
+        window_key = "long_rollout_windows" if args_cli.long_eval_windows else "rollout_windows"
+        windows = checkpoint.get(window_key)
         if not windows:
-            raise SystemExit(f"No validation rollout windows saved in {checkpoint_path}")
+            kind = "long validation" if args_cli.long_eval_windows else "validation"
+            raise SystemExit(f"No {kind} rollout windows saved in {checkpoint_path}")
+        if args_cli.long_eval_windows:
+            F = checkpoint.get("long_rollout_steps")
+            if type(F) is not int or F <= 0:
+                raise SystemExit(f"Missing or invalid long_rollout_steps in {checkpoint_path}")
+            mode = "free"  # Match the open-loop long evaluation from a single history.
         playbacks = [(f"{recording.name}:{demo}", start, scenario) for scenario, (demo, start) in windows.items()]
     else:
         playbacks = [(episode_id, 0, None) for episode_id in choose_episodes(split, recording)]
@@ -689,9 +702,9 @@ def main() -> None:
         fps = args_cli.fps or data_fps
         rows_per_frame = args_cli.speed * data_fps / fps
 
-        name = f"{checkpoint_path.stem}_{args_cli.renderer}_" + (
-            f"{args_cli.mode}_{layout}" if args_cli.ghost else "recording"
-        )
+        name = f"{checkpoint_path.stem}_{args_cli.renderer}_" + (f"{mode}_{layout}" if args_cli.ghost else "recording")
+        if args_cli.long_eval_windows:
+            name += f"_long_{F}_steps"
         if args_cli.speed != 1:
             name += f"_speed{args_cli.speed:g}"
         output_dir = args_cli.output_dir or run_dir / "videos" / name
@@ -727,7 +740,7 @@ def main() -> None:
                     # is exactly the code path training uses, so the inputs can't silently differ)
                     states, actions = dataset._load_episode(episode_index[episode_id])
                     states, actions = states[rows], actions[rows]
-                    predicted, has_prediction = predict_episode(model, stats, states, actions, args_cli.mode)
+                    predicted, has_prediction = predict_episode(model, stats, states, actions, mode)
                     env_states = stack_envs(recorded, ghost_states(recorded, predicted, state_fields, dataset))
                     errors = prediction_errors(predicted, states, has_prediction, recorded, state_fields)
                     print(f"[INFO] {in_split} {demo} ({outcome}, {span}) | prediction RMSE: {errors}")

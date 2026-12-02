@@ -82,10 +82,12 @@ def render_evaluation_video(
     device: torch.device,
     renderer: str,
     timeout_seconds: float,
+    long_eval_windows: bool = False,
 ) -> dict[str, Path]:
     """Render the checkpoint's scenario windows in one session and publish the finished clips."""
     expected = {f"{name}.mp4": name for name in scenarios}
     renderers = ("kit", "newton") if renderer == "auto" else (renderer,)
+    window_option = "--long_eval_windows" if long_eval_windows else "--eval_windows"
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(_RENDER_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
@@ -103,7 +105,7 @@ def render_evaluation_video(
                 with tempfile.TemporaryDirectory(dir=output_dir) as attempt:
                     # fmt: off
                     command = [
-                        sys.executable, str(script), "--checkpoint", str(checkpoint), "--split", "val", "--eval_windows",
+                        sys.executable, str(script), "--checkpoint", str(checkpoint), "--split", "val", window_option,
                         "--device", str(device), "--renderer", backend,
                         "--output_dir", attempt, "--width", "1280", "--height", "720", "--fps", "30",
                     ]

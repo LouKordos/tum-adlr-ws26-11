@@ -72,11 +72,21 @@ def wandb_keys(split: str, metrics: dict[str, float], scope: str | None = None) 
     return logged
 
 
-def log_validation(run, metrics: dict, step: int, clips: dict[str, Path]) -> None:
+def log_validation(
+    run,
+    metrics: dict,
+    step: int,
+    clips: dict[str, Path],
+    *,
+    video_section: str = "val_rollout_videos",
+    checkpoint_step: int | None = None,
+) -> None:
     if clips:
         try:
             videos = {
-                f"val_rollout_videos/{scenario}": wandb.Video(clip, caption=f"Validation step {step}, {scenario}")
+                f"{video_section}/{scenario}": wandb.Video(
+                    clip, caption=f"Checkpoint step {step if checkpoint_step is None else checkpoint_step}, {scenario}"
+                )
                 for scenario, clip in clips.items()
             }
             run.log({**metrics, **videos}, step=step)
@@ -431,7 +441,7 @@ def main(cfg: DictConfig) -> None:
     checkpoint = run_dir / ("best.pt" if (run_dir / "best.pt").exists() else "last.pt")
     selected = torch.load(checkpoint, map_location="cpu")
     model.load_state_dict(selected["model"])
-    selected_step = selected["step"]
+    selected_epoch, selected_step = selected["epoch"], selected["step"]
     del selected
     scenario_logged = {}
     scenario_limit = tr.logging.scenario_eval_windows
@@ -444,6 +454,7 @@ def main(cfg: DictConfig) -> None:
             scenario_logged |= window_forecast_logs(f"val_scenario_{name}", windows, selected_step)
 
     long_horizon = tr.logging.long_horizon_eval
+    long_playback = {}
     if scenario_limit and long_horizon.steps and long_horizon.windows:
         if long_horizon.steps <= wm.forecast_horizon:
             log.warning("Skipping long validation: %d steps must exceed the training horizon", long_horizon.steps)
@@ -452,19 +463,48 @@ def main(cfg: DictConfig) -> None:
             if not len(long_dataset):
                 log.warning("Skipping long validation: no complete windows for %d forecast steps", long_horizon.steps)
             else:
-                _, (states, actions) = load_random_windows(long_dataset, long_horizon.windows)
+                long_indices, (states, actions) = load_random_windows(long_dataset, long_horizon.windows)
                 for name, chosen in rollout_scenario_indices(
                     states, field_slices, scenario_limit, wm.history_horizon
                 ).items():
                     scope = f"val_long_{long_horizon.steps}_steps_{name}"
                     scenario_logged |= window_forecast_logs(scope, (states[chosen], actions[chosen]), selected_step)
+                    long_playback[name] = long_dataset.window_location(int(long_indices[chosen[0]]))
 
     # Test once, with the selected checkpoint. Never use it for decisions.
     test, _ = evaluate(
         model, islice(loaders["test"], tr.limit_batches), normalize, tr.loss.type, loss_weights, field_slices
     )
     test_logged = wandb_keys("test", test)
-    run.log({**test_logged, **scenario_logged}, step=step)
+    long_clips = {}
+    if video.enabled and long_playback:
+        steps = long_horizon.steps
+        long_checkpoint = save_checkpoint(
+            f"eval_long_{steps}_step_{selected_step:06d}.pt",
+            training_state=False,
+            epoch=selected_epoch,
+            step=selected_step,
+            long_rollout_steps=steps,
+            long_rollout_windows=long_playback,
+        )
+        long_clips = render_evaluation_video(
+            REPO_ROOT / "scripts" / "visualize_world_model.py",
+            long_checkpoint,
+            run_dir / "videos" / f"long_{steps}_steps",
+            scenarios=long_playback.keys(),
+            device=device,
+            renderer=video.renderer,
+            timeout_seconds=video.timeout_seconds,
+            long_eval_windows=True,
+        )
+    log_validation(
+        run,
+        {**test_logged, **scenario_logged},
+        step,
+        long_clips,
+        video_section=f"val_long_{long_horizon.steps}_steps_rollout_videos",
+        checkpoint_step=selected_step,
+    )
     run.summary.update(test_logged)
     log.info(
         f"{tr.loss.type} seed {cfg.seed} | test ({checkpoint.name}) | loss {test['loss']:.4g} | mse {test['mse']:.4g}"
