@@ -3,7 +3,6 @@ import json
 import logging
 import math
 import random
-import tempfile
 import time
 from collections import defaultdict
 from datetime import timedelta
@@ -224,14 +223,10 @@ def main(cfg: DictConfig) -> None:
         normalization = {key: (mean.cpu(), std.cpu()) for key, (mean, std) in stats.items()}
         config = OmegaConf.to_container(cfg, resolve=True)
         path = run_dir / name
-        # Stage on the same filesystem so readers only see the checkpoint once the write completes.
-        with tempfile.TemporaryDirectory(dir=run_dir) as staging_dir:
-            staged = Path(staging_dir) / name
-            torch.save(
-                {**state, "normalization": normalization, "config": config, "epoch": epoch, "step": step, **extra},
-                staged,
-            )
-            staged.replace(path)
+        torch.save(
+            {**state, "normalization": normalization, "config": config, "epoch": epoch, "step": step, **extra},
+            path,
+        )
         return path
 
     last_eval_step = None
