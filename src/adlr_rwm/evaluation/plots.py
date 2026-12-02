@@ -17,10 +17,20 @@ IMPACT_QUANTILE = 0.97  # impact: the 3% of windows with the largest one-step ve
 def pick_rollout_scenarios(
     state, action, field_slices: dict[str, slice], num_windows: int, history_horizon: int
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-    """Example windows for the rollout plots: {scenario: (state, action)}, num_windows each.
+    """Example windows for the rollout plots: {scenario: (state, action)}, up to num_windows each."""
+    return {
+        scenario: (state[chosen], action[chosen])
+        for scenario, chosen in rollout_scenario_indices(state, field_slices, num_windows, history_horizon).items()
+    }
+
+
+def rollout_scenario_indices(
+    state, field_slices: dict[str, slice], num_windows: int, history_horizon: int
+) -> dict[str, torch.Tensor]:
+    """Indices of example windows in the scenario pool, shared by rollout plots and videos.
 
     Drawn at random (fixed seed) from the windows that qualify for a scenario, not the most extreme ones, so they are
-    typical for it. state/action: a pool of raw (unnormalized) windows [windows, H + F, dim], e.g. random val windows.
+    typical for it. state: a pool of raw (unnormalized) windows [windows, H + F, dim], e.g. random val windows.
     lift_off: the object is still throughout the history and moves in the forecast (grasped, then lifted).
     in_motion: the object already moves at the last history step, so the history contains the dynamics.
     impact: the largest jumps of the object velocity in the forecast (landing, bouncing): the rare large errors.
@@ -28,22 +38,23 @@ def pick_rollout_scenarios(
     A scenario without qualifying windows is left out.
     """
     H = history_horizon
-    velocity = state[..., field_slices["object_root_velocity"]]  # linear (m/s) and angular (rad/s)
-    speed = velocity[..., :3].norm(dim=-1)  # [windows, H + F]
-    jump = velocity[:, H - 1 :].diff(dim=1).norm(dim=-1).amax(dim=1)  # largest one-step change, linear and angular
-    qualifies = {
-        "lift_off": (speed[:, :H].amax(dim=1) < STILL_SPEED) & (speed[:, H:].amax(dim=1) > MOVING_SPEED),
-        "in_motion": speed[:, H - 1] > MOVING_SPEED,
-        "impact": jump >= jump.quantile(IMPACT_QUANTILE),
-        "random": torch.ones(len(state), dtype=torch.bool),
-    }
+    qualifies = {}
+    if "object_root_velocity" in field_slices:
+        velocity = state[..., field_slices["object_root_velocity"]]  # linear (m/s) and angular (rad/s)
+        speed = velocity[..., :3].norm(dim=-1)  # [windows, H + F]
+        jump = velocity[:, H - 1 :].diff(dim=1).norm(dim=-1).amax(dim=1)  # largest one-step change
+        qualifies = {
+            "lift_off": (speed[:, :H].amax(dim=1) < STILL_SPEED) & (speed[:, H:].amax(dim=1) > MOVING_SPEED),
+            "in_motion": speed[:, H - 1] > MOVING_SPEED,
+            "impact": jump >= jump.quantile(IMPACT_QUANTILE),
+        }
+    qualifies["random"] = torch.ones(len(state), dtype=torch.bool)
     generator = torch.Generator().manual_seed(0)
     picked = {}
     for scenario, mask in qualifies.items():
         candidates = mask.nonzero().squeeze(1)
         if len(candidates):
-            chosen = candidates[torch.randperm(len(candidates), generator=generator)[:num_windows]]
-            picked[scenario] = (state[chosen], action[chosen])
+            picked[scenario] = candidates[torch.randperm(len(candidates), generator=generator)[:num_windows]]
     return picked
 
 

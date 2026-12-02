@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -21,13 +22,14 @@ _RENDER_LOCK = Path("/tmp") / f"adlr-rwm-render-{os.getuid()}.lock"
 
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("evaluation video exceeded its time budget")
+    if not 0 < remaining < float("inf"):
+        raise TimeoutError("evaluation video has no finite time remaining")
     return remaining
 
 
 def _acquire_render_slot(lock_fd: int, deadline: float) -> None:
     while True:
+        _remaining(deadline)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
@@ -76,15 +78,16 @@ def render_evaluation_video(
     checkpoint: Path,
     output_dir: Path,
     *,
-    episode: str,
+    scenarios: Collection[str],
     device: torch.device,
     renderer: str,
     timeout_seconds: float,
-) -> Path | None:
-    """Return the finished eval clip, or log the render failure and leave the checkpoint available."""
-    deadline = time.monotonic() + timeout_seconds
+) -> dict[str, Path]:
+    """Render the checkpoint's scenario windows in one session and publish the finished clips."""
+    expected = {f"{name}.mp4": name for name in scenarios}
     renderers = ("kit", "newton") if renderer == "auto" else (renderer,)
     try:
+        deadline = time.monotonic() + timeout_seconds
         output_dir.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(_RENDER_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
         try:
@@ -95,13 +98,13 @@ def render_evaluation_video(
                 try_fallback = renderer == "auto" and backend == "kit"
                 # Leave Newton part of the render budget even if Kit hangs during startup or capture.
                 attempt_deadline = time.monotonic() + 2 * _remaining(deadline) / 3 if try_fallback else deadline
-                render_log = output_dir / f"{backend}.log"
-                log.info("Rendering validation episode %s with %s (%s)", episode, backend, render_log)
+                render_log = output_dir / f"{Path(backend).name}.log"
+                log.info("Rendering validation scenarios with %s (%s)", backend, render_log)
                 with tempfile.TemporaryDirectory(dir=output_dir) as attempt:
                     # fmt: off
                     command = [
-                        sys.executable, str(script), "--checkpoint", str(checkpoint), "--split", "val",
-                        "--episodes", episode, "--device", str(device), "--renderer", backend,
+                        sys.executable, str(script), "--checkpoint", str(checkpoint), "--split", "val", "--eval_windows",
+                        "--device", str(device), "--renderer", backend,
                         "--output_dir", attempt, "--width", "1280", "--height", "720", "--fps", "30",
                     ]
                     # fmt: on
@@ -112,9 +115,11 @@ def render_evaluation_video(
                             raise
                         log.warning("Kit RTX timed out. Trying Newton. See %s", render_log)
                         continue
-                    clips = list(Path(attempt).glob("*.mp4"))
-                    if status == 0 and len(clips) == 1 and clips[0].stat().st_size > 0:
-                        return clips[0].replace(output_dir / clips[0].name)
+                    clips = {path.name: path for path in Path(attempt).glob("*.mp4") if path.stat().st_size > 0}
+                    if status == 0 and clips.keys() == expected.keys():
+                        return {
+                            name: clips[filename].replace(output_dir / filename) for filename, name in expected.items()
+                        }
                     interrupted = status in {-signal.SIGINT, -signal.SIGTERM, 128 + signal.SIGINT, 128 + signal.SIGTERM}
                     if try_fallback and not interrupted:
                         log.warning(
@@ -122,9 +127,9 @@ def render_evaluation_video(
                         )
                         continue
                     log.warning("Evaluation video failed (exit %d, %d clips). See %s", status, len(clips), render_log)
-                    return None
+                    return {}
         finally:
             os.close(lock_fd)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
         log.warning("Evaluation video for %s failed: %s. See %s", checkpoint.name, exc, output_dir)
-    return None
+    return {}

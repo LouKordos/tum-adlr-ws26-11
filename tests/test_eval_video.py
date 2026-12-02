@@ -13,11 +13,11 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from adlr_rwm.data.dataset import DEFAULT_STATE_FIELDS, RWMDataset
 from adlr_rwm.data.split import make_split
-from adlr_rwm.evaluation import evaluate, video
+from adlr_rwm.evaluation import evaluate, pick_rollout_scenarios, video
 from adlr_rwm.models import SystemDynamicsEnsemble
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,9 +25,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Exercise the real child process boundary and encoder without needing a graphics context in the test.
 RENDERER = """
 import argparse
-import os
 import subprocess
 from pathlib import Path
+import torch
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--checkpoint', type=Path, required=True)
@@ -35,19 +35,21 @@ parser.add_argument('--device', required=True)
 parser.add_argument('--mode', default='chunked')
 parser.add_argument('--renderer', required=True)
 parser.add_argument('--split', required=True)
-parser.add_argument('--episodes', required=True, nargs='+')
+parser.add_argument('--eval_windows', action='store_true', required=True)
 parser.add_argument('--output_dir', type=Path, required=True)
 parser.add_argument('--width', required=True, type=int)
 parser.add_argument('--height', required=True, type=int)
 parser.add_argument('--fps', required=True, type=int)
 args = parser.parse_args()
 assert args.checkpoint.is_file() and (args.checkpoint.parent / 'split.json').is_file()
-assert args.split == 'val' and args.episodes == [os.environ['TEST_EPISODE']]
+assert args.split == 'val'
 assert args.device == 'cpu' and args.mode == 'chunked'
 assert (args.width, args.height, args.fps) == (1280, 720, 30)
 print(args.renderer, args.checkpoint.name, flush=True)
 args.output_dir.mkdir(parents=True, exist_ok=True)
-path = args.output_dir / f'val_{args.episodes[0]}.mp4'
+windows = torch.load(args.checkpoint, map_location='cpu')['rollout_windows']
+assert set(windows) == {'lift_off', 'in_motion', 'impact', 'random'}
+path = args.output_dir / 'random.mp4'
 if args.renderer == 'kit' and '000003' in args.checkpoint.name:
     raise SystemExit(0)  # Renderer shut down without a clip.
 if args.renderer == 'kit' or '000003' in args.checkpoint.name:
@@ -58,6 +60,8 @@ subprocess.run([
     f'color=red:s={args.width}x{args.height}:r={args.fps}', '-frames:v', '2',
     '-c:v', 'libx264', '-threads', '1', str(path),
 ], check=True)
+for scenario in set(windows) - {'random'}:
+    (args.output_dir / f'{scenario}.mp4').write_bytes(path.read_bytes())
 """
 
 
@@ -73,13 +77,14 @@ import wandb
 log = wandb.Run.log
 
 def record_log(self, data, step=None, **kwargs):
-    if 'val_rollouts/video' in data and os.environ['TEST_MEDIA_ERROR'] == '1':
+    if any(key.startswith('val_rollout_videos/') for key in data) and os.environ['TEST_MEDIA_ERROR'] == '1':
         raise OSError('could not copy the video into W&B media storage')
     log(self, data, step=step, **kwargs)
     if 'val/mse' in data or 'test/mse' in data:
         row = {key: data[key] for key in ('val/mse', 'test/mse') if key in data}
         row['step'] = step
-        row['video'] = isinstance(data.get('val_rollouts/video'), wandb.Video)
+        row['videos'] = sorted(key.split('/')[1] for key, value in data.items() if isinstance(value, wandb.Video))
+        row['plots'] = sorted(key.split('/')[1] for key in data if key.startswith('val_rollouts/'))
         with Path(os.environ['TEST_LOG']).open('a') as file:
             file.write(json.dumps(row) + '\\n')
 
@@ -97,13 +102,18 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
         for index in range(10):
             handle.create_group(f"data/demo_{index}")
     split = make_split(recording, 0.3, 0.1, seed=0)
-    short_demo, expected_demo = (episode.split(":")[1] for episode in split["val"][:2])
+    short_demo = split["val"][0].split(":")[1]
     rng = np.random.default_rng(42)
     with h5py.File(recording, "a") as handle:
         for name, episode in handle["data"].items():
             length = 3 if name == short_demo else 12
             for field, dims in zip((*DEFAULT_STATE_FIELDS, "actions"), (9, 9, 7, 6, 8), strict=True):
-                episode[field] = rng.normal(size=(length, dims)).astype(np.float32)
+                values = rng.normal(size=(length, dims)).astype(np.float32)
+                if field.endswith("root_velocity"):
+                    values[:] = 0
+                    values[4:8, 0] = 0.5
+                    values[8:, 0] = 1.5
+                episode[field] = values
 
     (tmp_path / "src").symlink_to(REPO_ROOT / "src", target_is_directory=True)
     scripts = tmp_path / "scripts"
@@ -139,9 +149,14 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             "loss.type=mse",
             "checkpoint.interval=1",
             "logging.eval_interval=2",
+            "logging.eval_windows=17",
             "logging.log_interval=1",
             "logging.sampled_eval.windows=0",
-            "logging.rollout_plots.num_windows=0",
+            "logging.rollout_plots.num_windows=2",
+            "logging.rollout_plots.pool_windows=16",
+            "logging.rollout_plots.particles_per_head=2",
+            "logging.rollout_plots.trajectories=1",
+            "logging.rollout_plots.dpi=30",
             "logging.watch_interval=0",
         )
     ]
@@ -155,7 +170,6 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
             "WANDB_DIR": str(tmp_path),
             "MPLCONFIGDIR": str(tmp_path / "mpl"),
             "OMP_NUM_THREADS": "1",
-            "TEST_EPISODE": expected_demo,
             "TEST_LOG": str(log_path),
             "TEST_MEDIA_ERROR": str(int(media_error)),
         },
@@ -182,18 +196,24 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     val_rows = {row["step"]: row for row in history if "val/mse" in row}
     for snapshot in (first, final):
         assert val_rows[snapshot["step"]]["val/mse"] == pytest.approx(snapshot["val"]["mse"])
-    assert val_rows[2]["video"] == (not media_error) and not val_rows[3]["video"]
+    scenarios = ["impact", "in_motion", "lift_off", "random"]
+    assert val_rows[2]["plots"] == val_rows[3]["plots"] == scenarios
+    assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
+    assert first["rollout_windows"] == final["rollout_windows"]
+    for demo, start in first["rollout_windows"].values():
+        assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
     assert any("test/mse" in row for row in history)
     clips = list((run_dir / "videos").rglob("*.mp4"))
-    assert len(clips) == 1 and clips[0].parent.name == "step_000002"
+    assert sorted(clip.stem for clip in clips) == scenarios
+    assert all(clip.parent.name == "step_000002" for clip in clips)
     assert (run_dir / "videos/step_000003/newton.log").exists()
     media_clips = list(run_dir.glob("wandb/offline-run-*/files/media/videos/**/*.mp4"))
     if media_error:
         assert not media_clips
         assert "could not copy the video into W&B media storage" in execution.stdout
     else:
-        (media_clip,) = media_clips
-        assert media_clip.read_bytes() == clips[0].read_bytes()
+        assert len(media_clips) == len(scenarios)
+        assert all(media_clip.read_bytes() == clips[0].read_bytes() for media_clip in media_clips)
     probe = subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_entries", "stream=width,height,r_frame_rate", "-of", "json", str(clips[0])],
         text=True,
@@ -202,7 +222,27 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert json.loads(probe)["streams"][0] == {"width": 1280, "height": 720, "r_frame_rate": "30/1"}
 
     validation = RWMDataset(recording, 2, 2, included_episodes=split["val"])
-    batches = list(islice(DataLoader(validation, batch_size=4), 3))
+    val_indices = (
+        torch.randperm(len(validation), generator=torch.Generator().manual_seed(0))[:17].sort().values.tolist()
+    )
+    val_subset = Subset(validation, val_indices)
+    pool_indices = (
+        torch.randperm(len(val_subset), generator=torch.Generator().manual_seed(0))[:16].sort().values.tolist()
+    )
+    pool = [val_subset[index] for index in pool_indices]
+    expected_plots = pick_rollout_scenarios(
+        torch.stack([window["state"] for window in pool]),
+        torch.stack([window["action"] for window in pool]),
+        validation.state_field_slices,
+        num_windows=2,
+        history_horizon=2,
+    )
+    with h5py.File(recording, "r") as handle:
+        for scenario, (demo, start) in first["rollout_windows"].items():
+            recorded = handle[f"data/{demo}/{DEFAULT_STATE_FIELDS[0]}"][start : start + 4]
+            np.testing.assert_array_equal(expected_plots[scenario][0][0, :, :9], recorded)
+
+    batches = list(islice(DataLoader(val_subset, batch_size=4), 3))
     for snapshot in (first, final):
         model = SystemDynamicsEnsemble(OmegaConf.create(snapshot["config"]["world_model"]))
         model.load_state_dict(snapshot["model"])
@@ -239,7 +279,7 @@ def test_video_waits_for_shared_slot_and_kills_process_group_on_timeout(tmp_path
             script,
             tmp_path / "eval_step_000002.pt",
             tmp_path / "videos",
-            episode="demo_0",
+            scenarios=["newton"],
             device=torch.device("cpu"),
             renderer=renderer,
             timeout_seconds=timeout,
@@ -247,10 +287,11 @@ def test_video_waits_for_shared_slot_and_kills_process_group_on_timeout(tmp_path
 
     with lock.open("w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert render(0.1) is None
+        assert not render(0.1)
+        assert not render(float("nan"))
         assert not worker.exists()
 
-    fallback_clip = render(3)
+    clips = render(3)
     pid = int(worker.read_text())
     deadline = time.monotonic() + 2
     status = Path(f"/proc/{pid}/stat")
@@ -265,9 +306,9 @@ def test_video_waits_for_shared_slot_and_kills_process_group_on_timeout(tmp_path
     with lock.open() as released:
         fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if renderer == "auto":
-        assert fallback_clip is not None and fallback_clip.read_bytes() == b"fallback video"
+        assert clips["newton"].read_bytes() == b"fallback video"
     else:
-        assert fallback_clip is None and not list((tmp_path / "videos").glob("*.mp4"))
+        assert not clips and not list((tmp_path / "videos").glob("*.mp4"))
 
 
 def test_trainer_sigterm_stops_renderer_and_releases_slot(tmp_path):
@@ -289,7 +330,7 @@ def test_trainer_sigterm_stops_renderer_and_releases_slot(tmp_path):
             "video._RENDER_LOCK = root / 'render.lock'",
             "video.render_evaluation_video(",
             "    root / 'render.py', root / 'eval.pt', root / 'output',",
-            "    episode='demo_0', device=torch.device('cpu'), renderer='kit', timeout_seconds=15)",
+            "    scenarios=['random'], device=torch.device('cpu'), renderer='kit', timeout_seconds=15)",
         )
     )
     with subprocess.Popen([sys.executable, "-c", trainer]) as process:

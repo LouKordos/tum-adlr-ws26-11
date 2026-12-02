@@ -91,11 +91,15 @@ parser.add_argument(
     default="test",
     help="Split to pick random episodes from (default: test, i.e. episodes the model has never seen).",
 )
-parser.add_argument(
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument(
     "--episodes",
     nargs="+",
     default=None,
     help="Episodes to render, e.g. demo_12 demo_345. Default: --num_episodes random episodes of --split.",
+)
+selection.add_argument(
+    "--eval_windows", action="store_true", help="Replay the named scenario windows saved in an eval checkpoint."
 )
 parser.add_argument("--num_episodes", type=int, default=4, help="Number of random episodes (default: 4).")
 parser.add_argument("--seed", type=int, default=0, help="Seed for picking the random episodes (default: 0).")
@@ -267,8 +271,8 @@ def choose_episodes(split: dict[str, list[str]], recording: Path) -> list[str]:
     return random.Random(args_cli.seed).sample(candidates, k=min(args_cli.num_episodes, len(candidates)))
 
 
-def read_recorded_states(episode: h5py.Group) -> dict[str, dict[str, dict[str, torch.Tensor]]]:
-    """Full recorded scene state of one episode: {asset type: {asset name: {quantity: tensor [T, dim]}}}.
+def read_recorded_states(episode: h5py.Group, rows: slice) -> dict[str, dict[str, dict[str, torch.Tensor]]]:
+    """Recorded scene states for the requested rows: {asset type: {asset name: {quantity: tensor [T, dim]}}}.
 
     Isaac Lab's recorder stores scene.get_state(is_relative=True) after every step under
     states/<asset type>/<asset name>/<quantity>, e.g. states/articulation/robot/joint_position. Reading it back
@@ -277,7 +281,7 @@ def read_recorded_states(episode: h5py.Group) -> dict[str, dict[str, dict[str, t
     """
     return {
         asset_type: {
-            asset_name: {quantity: torch.from_numpy(data[:]) for quantity, data in asset.items()}
+            asset_name: {quantity: torch.from_numpy(data[rows]) for quantity, data in asset.items()}
             for asset_name, asset in assets.items()
         }
         for asset_type, assets in episode["states"].items()
@@ -611,7 +615,13 @@ def main() -> None:
 
     recording = find_recording(checkpoint)
     split = json.loads((run_dir / "split.json").read_text())
-    episode_ids = choose_episodes(split, recording)
+    if args_cli.eval_windows:
+        windows = checkpoint.get("rollout_windows")
+        if not windows:
+            raise SystemExit(f"No validation rollout windows saved in {checkpoint_path}")
+        playbacks = [(f"{recording.name}:{demo}", start, scenario) for scenario, (demo, start) in windows.items()]
+    else:
+        playbacks = [(episode_id, 0, None) for episode_id in choose_episodes(split, recording)]
 
     task = args_cli.task or read_task_name(recording)
     if task is None:
@@ -629,7 +639,9 @@ def main() -> None:
         for key in ("state_fields", "action_field", "quaternion_slices")
         if key in training_dataset
     }
-    dataset = RWMDataset(recording, H, F, included_episodes=episode_ids, preload=True, **preprocessing)
+    dataset = RWMDataset(
+        recording, H, F, included_episodes={episode_id for episode_id, _, _ in playbacks}, preload=True, **preprocessing
+    )
     state_fields = dataset.state_fields
     # Which assets the model predicts, e.g. {"robot", "object"} (the asset name is the 3rd part of each field)
     ghost_assets = {field.split("/")[2] for field in state_fields}
@@ -676,7 +688,7 @@ def main() -> None:
         episode_index = {f"{recording.name}:{ep.demo}": i for i, ep in enumerate(dataset._episodes)}
 
         with h5py.File(recording, "r") as handle:
-            for episode_id in episode_ids:
+            for episode_id, start, scenario in playbacks:
                 if episode_id not in episode_index:
                     print(f"[WARN] {episode_id} skipped: not in the recording or shorter than H + F = {H + F} steps")
                     continue
@@ -684,20 +696,33 @@ def main() -> None:
                 info = dataset._episodes[episode_index[episode_id]]
                 in_split = next((name for name, ids in split.items() if episode_id in ids), "unknown split")
                 outcome = "success" if info.success else "failure"
-                path = output_dir / f"{in_split}_{demo}_{outcome}.mp4"
+                if scenario is not None:
+                    if not re.fullmatch(r"[a-z_]+", scenario):
+                        raise ValueError(f"Invalid rollout scenario name: {scenario!r}")
+                    stop = start + H + F
+                    if start < 0 or stop > info.length:
+                        raise ValueError(f"Rollout {scenario} rows {start}:{stop} are outside {demo}")
+                    path = output_dir / f"{scenario}.mp4"
+                    span = f"rows {start}:{stop}"
+                else:
+                    stop = info.length
+                    path = output_dir / f"{in_split}_{demo}_{outcome}.mp4"
+                    span = f"{stop} steps"
+                rows = slice(start, stop)
 
-                recorded = read_recorded_states(handle["data"][demo])
+                recorded = read_recorded_states(handle["data"][demo], rows)
                 if args_cli.ghost:
                     # Model inputs, preprocessed like in training (_load_episode is internal to RWMDataset, but it
                     # is exactly the code path training uses, so the inputs can't silently differ)
                     states, actions = dataset._load_episode(episode_index[episode_id])
+                    states, actions = states[rows], actions[rows]
                     predicted, has_prediction = predict_episode(model, stats, states, actions, args_cli.mode)
                     env_states = stack_envs(recorded, ghost_states(recorded, predicted, state_fields, dataset))
                     errors = prediction_errors(predicted, states, has_prediction, recorded, state_fields)
-                    print(f"[INFO] {in_split} {demo} ({outcome}, {info.length} steps) | prediction RMSE: {errors}")
+                    print(f"[INFO] {in_split} {demo} ({outcome}, {span}) | prediction RMSE: {errors}")
                 else:
                     env_states = stack_envs(recorded)
-                    print(f"[INFO] {in_split} {demo} ({outcome}, {info.length} steps)")
+                    print(f"[INFO] {in_split} {demo} ({outcome}, {span})")
 
                 if args_cli.renderer == "kit":
                     for _ in range(KIT_WARMUP_RENDERS):
@@ -705,13 +730,16 @@ def main() -> None:
 
                 writer = Mp4Writer(path, fps)
                 try:
-                    num_frames = math.floor((info.length - 1) / rows_per_frame) + 1  # the last frame shows the last row
+                    last_row = stop - start - 1
+                    # Keep the final forecast point visible even when the video frame grid misses its timestamp.
+                    round_frames = math.ceil if scenario is not None else math.floor
+                    num_frames = round_frames(last_row / rows_per_frame) + 1
                     for frame in range(num_frames):
                         if not visualizer.is_running():
                             if args_cli.window:
                                 raise KeyboardInterrupt
                             raise RuntimeError(f"Visualizer stopped at frame {frame} of {num_frames}")
-                        image = render_frame(env, visualizer, env_states, frame * rows_per_frame)
+                        image = render_frame(env, visualizer, env_states, min(frame * rows_per_frame, last_row))
                         if frame == 0 and not image.any():
                             # A completely black image means the renderer isn't working, e.g. RTX on a GPU without
                             # ray tracing cores. Isaac Sim only logs that as a warning, so stop here instead of

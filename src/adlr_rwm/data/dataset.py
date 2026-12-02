@@ -245,6 +245,11 @@ class RWMDataset(Dataset):
     def __len__(self) -> int:
         return len(self._windows)
 
+    def window_location(self, idx: int) -> tuple[str, int]:
+        """Return the episode name and source row of a window in this dataset."""
+        ep_idx, start = self._windows[idx]
+        return self._episodes[ep_idx].demo, start
+
     def __getitem__(self, idx: int) -> dict[str, Tensor]:
         """Slice a fixed-length ``(state, action)`` window (and optional metadata) by window index."""
         ep_idx, start = self._windows[idx]

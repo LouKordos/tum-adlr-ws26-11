@@ -27,9 +27,9 @@ from adlr_rwm.evaluation import (
     figure_to_array,
     logstd_bounds,
     mse_and_variance_over_forecast_steps,
-    pick_rollout_scenarios,
     rollout_figure,
 )
+from adlr_rwm.evaluation.plots import rollout_scenario_indices
 from adlr_rwm.evaluation.video import render_evaluation_video
 from adlr_rwm.models import LOSS_TERMS, SystemDynamicsEnsemble
 
@@ -49,14 +49,17 @@ def wandb_keys(split: str, metrics: dict[str, float]) -> dict[str, float]:
     }
 
 
-def log_validation(run, metrics: dict, step: int, clip: Path | None, episode: str | None) -> None:
-    if clip is not None:
+def log_validation(run, metrics: dict, step: int, clips: dict[str, Path]) -> None:
+    if clips:
         try:
-            video = wandb.Video(clip, caption=f"Validation step {step}, {episode}")
-            run.log({**metrics, "val_rollouts/video": video}, step=step)
+            videos = {
+                f"val_rollout_videos/{scenario}": wandb.Video(clip, caption=f"Validation step {step}, {scenario}")
+                for scenario, clip in clips.items()
+            }
+            run.log({**metrics, **videos}, step=step)
             return
         except (OSError, ValueError, wandb.errors.Error) as exc:
-            log.warning("Could not log validation video %s to W&B: %s", clip, exc)
+            log.warning("Could not log validation videos at step %d to W&B: %s", step, exc)
     run.log(metrics, step=step)
 
 
@@ -69,11 +72,6 @@ def main(cfg: DictConfig) -> None:
     torch.manual_seed(cfg.seed)
     device = torch.device(wm.device)
     video = tr.logging.rollout_video
-    if video.enabled:
-        if video.renderer not in {"auto", "kit", "newton"}:
-            raise ValueError(f"Invalid rollout video renderer: {video.renderer}")
-        if not math.isfinite(video.timeout_seconds) or video.timeout_seconds <= 0:
-            raise ValueError("The rollout video timeout must be a positive number of seconds")
 
     data_dir = Path(tr.dataset.data_dir)
     data_dir = data_dir if data_dir.is_absolute() else REPO_ROOT / data_dir
@@ -87,8 +85,6 @@ def main(cfg: DictConfig) -> None:
         for name, ids in split.items()
     }
     train_set = datasets["train"]
-    # The validation dataset has already filtered out episodes too short to forecast.
-    video_episode = datasets["val"]._episodes[0].demo if video.enabled else None
     for name, dataset in datasets.items():
         log.info("%-5s: %6d episodes, %8d windows", name, len(split[name]), len(dataset))
 
@@ -162,8 +158,8 @@ def main(cfg: DictConfig) -> None:
     }
     field_slices = train_set.state_field_slices
 
-    def load_random_windows(dataset, num_windows: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """A fixed random subset of the windows of dataset as raw (state, action) tensors, loaded once.
+    def load_random_windows(dataset, num_windows: int) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Indices and raw (state, action) tensors of a fixed random subset, loaded once.
 
         Random over the whole dataset: its first windows would all come from the first few episodes.
         """
@@ -172,20 +168,29 @@ def main(cfg: DictConfig) -> None:
         loader = make_dataloader(
             Subset(dataset, picked.tolist()), **{**tr.dataloader, "shuffle": False, "drop_last": False}
         )
-        return tuple(torch.cat(values) for values in zip(*((batch["state"], batch["action"]) for batch in loader)))
+        states, actions = zip(*((batch["state"], batch["action"]) for batch in loader))
+        return picked, (torch.cat(states), torch.cat(actions))
 
     sampled_eval = tr.logging.sampled_eval
     sampled_windows, num_particles = None, sampled_eval.particles_per_head * wm.ensemble_size
     if sampled_eval.windows:
-        sampled_windows = load_random_windows(eval_sets["val"], sampled_eval.windows)
+        _, sampled_windows = load_random_windows(eval_sets["val"], sampled_eval.windows)
         log.info("Monte Carlo evaluations: %d windows x %d particles", len(sampled_windows[0]), num_particles)
-    # The same example windows are plotted at every evaluation, per scenario
+    # Keep the examples fixed across evals. Video replays the first plotted window from each scenario.
     plots = tr.logging.rollout_plots
-    rollout_windows = {}
-    if plots.num_windows:
-        pool = load_random_windows(eval_sets["val"], plots.pool_windows)
-        rollout_windows = pick_rollout_scenarios(*pool, field_slices, plots.num_windows, wm.history_horizon)
-        log.info("Rollout plots: %s", ", ".join(f"{name} ({len(s)})" for name, (s, _) in rollout_windows.items()))
+    rollout_windows, playback_windows = {}, {}
+    if plots.pool_windows and (plots.num_windows or video.enabled):
+        val_set = eval_sets["val"]
+        pool_indices, (states, actions) = load_random_windows(val_set, plots.pool_windows)
+        scenarios = rollout_scenario_indices(states, field_slices, max(1, plots.num_windows), wm.history_horizon)
+        if plots.num_windows:
+            rollout_windows = {name: (states[chosen], actions[chosen]) for name, chosen in scenarios.items()}
+            log.info("Rollout plots: %s", ", ".join(f"{name} ({len(s)})" for name, (s, _) in rollout_windows.items()))
+        for name, chosen in scenarios.items():
+            index = int(pool_indices[chosen[0]])
+            if isinstance(val_set, Subset):
+                index = val_set.indices[index]
+            playback_windows[name] = datasets["val"].window_location(index)
 
     optimizers = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}
     optimizer = optimizers[tr.optimizer.type](
@@ -219,6 +224,7 @@ def main(cfg: DictConfig) -> None:
         normalization = {key: (mean.cpu(), std.cpu()) for key, (mean, std) in stats.items()}
         config = OmegaConf.to_container(cfg, resolve=True)
         path = run_dir / name
+        # Stage on the same filesystem so readers only see the checkpoint once the write completes.
         with tempfile.TemporaryDirectory(dir=run_dir) as staging_dir:
             staged = Path(staging_dir) / name
             torch.save(
@@ -237,7 +243,9 @@ def main(cfg: DictConfig) -> None:
         eval_start = time.perf_counter()
         val_batches = islice(loaders["val"], tr.limit_batches)
         val, curves = evaluate(model, val_batches, normalize, tr.loss.type, loss_weights, field_slices)
-        checkpoint = save_checkpoint(f"eval_step_{step:06d}.pt", training_state=False, val=val)
+        checkpoint = save_checkpoint(
+            f"eval_step_{step:06d}.pt", training_state=False, val=val, rollout_windows=playback_windows
+        )
         mse_curves.append((step, curves["all"]["mse"]))
         logged = wandb_keys("val", val)
         if sampled_windows is not None:
@@ -264,18 +272,18 @@ def main(cfg: DictConfig) -> None:
             )
             if tr.checkpoint.keep_best:
                 save_checkpoint("best.pt", val=val)
-        clip = None
-        if video_episode is not None:
-            clip = render_evaluation_video(
+        clips = {}
+        if video.enabled and playback_windows:
+            clips = render_evaluation_video(
                 REPO_ROOT / "scripts" / "visualize_world_model.py",
                 checkpoint,
                 run_dir / "videos" / f"step_{step:06d}",
-                episode=video_episode,
+                scenarios=playback_windows.keys(),
                 device=device,
                 renderer=video.renderer,
                 timeout_seconds=video.timeout_seconds,
             )
-        log_validation(run, logged, step, clip, video_episode)
+        log_validation(run, logged, step, clips)
         steps = " ".join(f"{val[f'mse_step_{k + 1}']:.3g}" for k in range(wm.forecast_horizon))
         fields = " ".join(f"{name} {val[f'mse_{name}']:.3g}" for name in field_slices)
         if sampled_windows is not None:

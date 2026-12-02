@@ -73,7 +73,7 @@ logging:
       - [object_root_velocity, 2, object z velocity (m/s)]
       - [robot_joint_position, 1, joint 2 (rad)]
       - [robot_joint_position, 7, finger (m)]
-  rollout_video:             # 720p, 30 fps ghost replay of one fixed validation episode
+  rollout_video:             # 720p, 30 fps ghost replay of one window per validation rollout scenario
     enabled: true
     renderer: auto           # auto tries Kit RTX and falls back to Newton if Kit cannot render
     timeout_seconds: 180     # shared budget for waiting for a render slot and running the renderer
