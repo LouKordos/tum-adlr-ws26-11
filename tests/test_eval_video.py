@@ -93,6 +93,8 @@ def record_log(self, data, step=None, **kwargs):
         row['calibration'] = 'val_sampled_forecast_calibration/coverage_1sigma' in data
         row['per_step'] = 'val_mse_by_forecast_step/mse_step_1' in data
         row['predictive_nll'] = data.get('val_sampled_predictive_nll/mean')
+        row['spearman'] = {key: value for key, value in data.items()
+                           if '_uncertainty_error_spearman_by_forecast_step/' in key and isinstance(value, float)}
         with Path(os.environ['TEST_LOG']).open('a') as file:
             file.write(json.dumps(row) + '\\n')
 
@@ -211,6 +213,14 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
     assert all(row["calibration"] == media_error and row["per_step"] for row in val_rows.values())
     assert all((row["predictive_nll"] is not None) == media_error for row in val_rows.values())
+    kinds = ("aleatoric", "epistemic") if media_error else ("epistemic",)
+    for row in history:
+        split_name = "val" if "val/mse" in row else "test"
+        assert row["spearman"].keys() == {
+            f"{split_name}_uncertainty_error_spearman_by_forecast_step/{kind}_step_{step}"
+            for kind in kinds
+            for step in (1, 2)
+        }
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
@@ -277,6 +287,17 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     media = next(run_dir.glob("wandb/offline-run-*/files/media"))
     assert not list(media.rglob("*.table.json"))
     plotly = media / "plotly"
+    spearman_path = next(plotly.glob("val_uncertainty_error_spearman_by_forecast_step/over_horizon_3_*.plotly.json"))
+    spearman_traces = json.loads(spearman_path.read_text())["data"]
+    assert [trace["name"] for trace in spearman_traces] == ["Aleatoric", "Epistemic"]
+    for trace in spearman_traces:
+        assert trace["x"] == [1, 2]
+        assert trace["y"] == [
+            val_rows[3]["spearman"].get(
+                f"val_uncertainty_error_spearman_by_forecast_step/{trace['name'].lower()}_step_{step}"
+            )
+            for step in (1, 2)
+        ]
     growth_path = next(plotly.glob("val_mse_growth_over_horizon/growth_curves_3_*.plotly.json"))
     growth = json.loads(growth_path.read_text())
     assert {trace["name"]: trace["y"][-1] for trace in growth["data"]} == pytest.approx(

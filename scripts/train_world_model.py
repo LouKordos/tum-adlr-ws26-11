@@ -33,6 +33,7 @@ from adlr_rwm.evaluation.plots import (
     mse_over_forecast_steps,
     predictive_nll_over_forecast_steps,
     rollout_scenario_indices,
+    uncertainty_error_spearman_over_forecast_steps,
 )
 from adlr_rwm.evaluation.video import render_evaluation_video
 from adlr_rwm.models import LOSS_TERMS, SystemDynamicsEnsemble
@@ -55,6 +56,10 @@ def wandb_keys(split: str, metrics: dict[str, float]) -> dict[str, float]:
             if math.isfinite(value):
                 group = "all_states" if key == "mse_growth" else key.removeprefix("mse_growth_")
                 logged[f"{split}_mse_growth_over_horizon/{group}"] = value
+        elif "_error_spearman_step_" in key:
+            if math.isfinite(value):
+                name = key.replace("_error_spearman_", "_", 1)
+                logged[f"{split}_uncertainty_error_spearman_by_forecast_step/{name}"] = value
         else:
             logged[f"{split}/{key}"] = value
     return logged
@@ -257,6 +262,9 @@ def main(cfg: DictConfig) -> None:
         logged = wandb_keys("val", val)
         charts = mse_over_forecast_steps(mse_history)
         charts |= mse_growth_over_forecast_steps(curves, step)
+        charts["uncertainty_error_spearman_by_forecast_step/over_horizon"] = (
+            uncertainty_error_spearman_over_forecast_steps(curves["all"], step)
+        )
         if sampled_windows is not None:
             sampled, sampled_curves = evaluate_sampled(model, *sampled_windows, normalize, num_particles, field_slices)
             source = f"{num_particles} particles x {len(sampled_windows[0])} windows"
@@ -303,9 +311,11 @@ def main(cfg: DictConfig) -> None:
         fields = " ".join(f"{name} {val[f'mse_{name}']:.3g}" for name in field_slices)
         if sampled_windows is not None:
             fields += f" | coverage ±1σ {sampled['coverage_1sigma']:.0%} ±2σ {sampled['coverage_2sigma']:.0%}"
+        last_step = wm.forecast_horizon
+        epistemic_rho = val[f"epistemic_error_spearman_step_{last_step}"]
         log.info(
             f"{tr.loss.type} seed {cfg.seed} | epoch {epoch} step {step} val | loss {val['loss']:.4g} | mse {val['mse']:.4g} (per step: {steps}) | {fields} | "
-            f"epistemic-error corr {val['epistemic_error_corr']:.2f} | best {tr.checkpoint.best_metric} "
+            f"epistemic-error Spearman ρ at step {last_step} {epistemic_rho:.2f} | best {tr.checkpoint.best_metric} "
             f"{best:.4g}{' (new)' if is_best else ''} | eval {hms(time.perf_counter() - eval_start)}, "
             f"total {hms(time.perf_counter() - start)}"
         )

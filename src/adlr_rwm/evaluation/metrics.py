@@ -4,7 +4,9 @@ from collections import defaultdict
 from contextlib import contextmanager
 from math import inf, nan
 
+import numpy as np
 import torch
+from scipy.stats import spearmanrho
 
 from adlr_rwm.models import LOSS_TERMS
 
@@ -18,6 +20,20 @@ def relative_mse(mse: list[float]) -> list[float] | None:
     """MSE at each forecast step divided by step 1, undefined for a zero or nonfinite baseline."""
     first = mse[0]
     return [value / first for value in mse] if 0 < first < inf else None
+
+
+def _spearman_by_forecast_step(error: np.ndarray, uncertainty: np.ndarray) -> list[float]:
+    """Rank across windows independently at each step. Constant or nonfinite columns are undefined."""
+    valid = (
+        np.isfinite(error).all(axis=0)
+        & np.isfinite(uncertainty).all(axis=0)
+        & (error != error[:1]).any(axis=0)
+        & (uncertainty != uncertainty[:1]).any(axis=0)
+    )
+    coefficients = np.full(error.shape[1], nan)
+    if valid.any():
+        coefficients[valid] = spearmanrho(error[:, valid], uncertainty[:, valid], axis=0).statistic
+    return coefficients.tolist()
 
 
 @contextmanager
@@ -59,6 +75,7 @@ def evaluate(
     mean over windows and over all state dims or the dims of that field, in normalized units. variance = aleatoric_var
     + epistemic_var is the predicted variance of a single step: forecast() feeds back the mean, so it doesn't include
     the uncertainty accumulated over the rollout (that is evaluate_sampled()).
+    The "all" group also has Spearman correlations of uncertainty with per-window MSE at each forecast step.
     """
     model.eval()
     sums, sq_err, n = defaultdict(float), 0.0, 0
@@ -75,9 +92,9 @@ def evaluate(
             forecast = model.forecast(state, action)
             err = (forecast.mean - state[:, model.history_horizon :]).square()  # [batch, forecast step, state dim]
             sq_err = sq_err + err.sum(dim=0)
-            window_err.append(err.mean(dim=(1, 2)))
-            aleatoric.append(forecast.aleatoric.mean(dim=1))
-            epistemic.append(forecast.epistemic.mean(dim=1))
+            window_err.append(err.mean(dim=-1))
+            aleatoric.append(forecast.aleatoric)
+            epistemic.append(forecast.epistemic)
             for name, value in var_sums.items():
                 var_sums[name] = value + getattr(forecast, name).sum(dim=0)
             n += len(state)
@@ -88,17 +105,22 @@ def evaluate(
     metrics["mse"] = mse.mean().item()  # headline number: all steps and dims, comparable across loss types
     metrics |= {f"mse_step_{k + 1}": value.item() for k, value in enumerate(mse.mean(dim=1))}
     metrics |= {f"mse_{name}": mse[:, dims].mean().item() for name, dims in field_slices.items()}
-    window_err = torch.cat(window_err)
-    for name, values in (("aleatoric", torch.cat(aleatoric)), ("epistemic", torch.cat(epistemic))):
-        metrics[name] = values.mean().item()
-        # Does the model know when it is wrong? Correlation of per-window uncertainty with per-window error
-        metrics[f"{name}_error_corr"] = torch.corrcoef(torch.stack([values, window_err]))[0, 1].item()
+    errors = torch.cat(window_err).cpu().numpy()
+    correlations = {}
+    for kind, uncertainty_batches in (("aleatoric", aleatoric), ("epistemic", epistemic)):
+        uncertainty = torch.cat(uncertainty_batches).cpu().numpy()
+        metrics[kind] = uncertainty.mean().item()
+        key = f"{kind}_error_spearman"
+        coefficients = _spearman_by_forecast_step(errors, uncertainty)
+        correlations[key] = coefficients
+        metrics.update({f"{key}_step_{step}": rho for step, rho in enumerate(coefficients, start=1)})
     per_dim = {"mse": mse} | {name: value / n for name, value in var_sums.items()}  # each [forecast step, state dim]
     per_dim["variance"] = per_dim["aleatoric_var"] + per_dim["epistemic_var"]
     curves = {
         group: {name: values[:, dims].mean(dim=1).tolist() for name, values in per_dim.items()}
         for group, dims in ({"all": slice(None)} | field_slices).items()
     }
+    curves["all"].update(correlations)
     for group, curve in curves.items():
         growth = relative_mse(curve["mse"])
         key = "mse_growth" if group == "all" else f"mse_growth_{group}"

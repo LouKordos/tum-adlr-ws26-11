@@ -226,3 +226,12 @@ def predictive_nll_over_forecast_steps(nll: list[float], step: int, source: str)
         f"Sampled predictive NLL · Step {step:,} ({source})",
         "Nats per full state vector (normalized coordinates)",
     )
+
+
+def uncertainty_error_spearman_over_forecast_steps(curve: dict[str, list[float]], step: int) -> wandb.Plotly:
+    """Show how well each uncertainty measure ranks the windows by MSE at a given horizon."""
+    return _horizon_chart(
+        {"Aleatoric": curve["aleatoric_error_spearman"], "Epistemic": curve["epistemic_error_spearman"]},
+        f"Uncertainty vs MSE by forecast step · Evaluation {step:,}",
+        "Spearman ρ",
+    )
