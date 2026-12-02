@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader, Subset
 
 from adlr_rwm.data.dataset import DEFAULT_STATE_FIELDS, RWMDataset
 from adlr_rwm.data.split import make_split
-from adlr_rwm.evaluation import evaluate, pick_rollout_scenarios, video
+from adlr_rwm.evaluation import evaluate, video
 from adlr_rwm.evaluation.plots import mse_over_forecast_steps, rollout_scenario_indices
 from adlr_rwm.models import SystemDynamicsEnsemble
 
@@ -53,6 +53,10 @@ assert (args.width, args.height, args.fps) == (1280, 720, 30)
 print(args.renderer, args.checkpoint.name, flush=True)
 args.output_dir.mkdir(parents=True, exist_ok=True)
 checkpoint = torch.load(args.checkpoint, map_location='cpu')
+publish_dir = args.output_dir.parent  # The renderer writes into a temporary directory.
+step_dir = publish_dir.parent if args.long_eval_windows else publish_dir
+assert step_dir.name == f'step_{checkpoint["step"]:06d}'
+assert args.checkpoint.name == f'eval_{step_dir.name}.pt'
 windows = checkpoint['long_rollout_windows' if args.long_eval_windows else 'rollout_windows']
 if args.long_eval_windows:
     assert checkpoint['long_rollout_steps'] == 6
@@ -66,7 +70,7 @@ if args.renderer == 'kit' or (args.eval_windows and '000003' in args.checkpoint.
     raise SystemExit(1)
 subprocess.run([
     'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
-    f'color=red:s={args.width}x{args.height}:r={args.fps}', '-frames:v', '2',
+    f'color={("red" if checkpoint["step"] == 2 else "blue")}:s={args.width}x{args.height}:r={args.fps}', '-frames:v', '2',
     '-c:v', 'libx264', '-threads', '1', str(path),
 ], check=True)
 for scenario in set(windows) - {'random'}:
@@ -89,11 +93,12 @@ def record_log(self, data, step=None, **kwargs):
     if any(key.startswith('val_rollout_videos/') for key in data) and os.environ['TEST_MEDIA_ERROR'] == '1':
         raise OSError('could not copy the video into W&B media storage')
     log(self, data, step=step, **kwargs)
-    if 'val/mse' in data or 'test/mse' in data:
+    videos = sorted(key for key, value in data.items() if isinstance(value, wandb.Video))
+    if 'val/mse' in data or 'test/mse' in data or videos:
         row = {key: data[key] for key in ('val/mse', 'test/mse') if key in data}
         row['step'] = step
-        row['videos'] = sorted(key.split('/')[1] for key, value in data.items() if isinstance(value, wandb.Video))
-        row['plots'] = sorted(key.split('/')[1] for key in data if key.startswith('val_rollout_trajectory_plots/'))
+        row['videos'] = videos
+        row['plots'] = sorted(key for key, value in data.items() if isinstance(value, wandb.Image))
         row['growth'] = {key.split('/')[1]: value for key, value in data.items()
                          if key.startswith('val_mse_growth_over_horizon/') and isinstance(value, float)}
         row['calibration'] = 'val_sampled_forecast_calibration/coverage_1sigma' in data
@@ -217,69 +222,75 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     last = torch.load(run_dir / "last.pt", map_location="cpu")
     assert last["step"] == 3 and "optimizer" in last
     torch.testing.assert_close(final["model"], last["model"])
-    assert (run_dir / "best.pt").exists() and (run_dir / "epoch_0001.pt").exists()
+    assert (run_dir / "epoch_0001.pt").exists()
+    best = torch.load(run_dir / "best.pt", map_location="cpu")
+    expected_best = min((first, final), key=lambda snapshot: snapshot["val"]["mse"])
+    assert best["step"] == expected_best["step"]
+    torch.testing.assert_close(best["model"], expected_best["model"])
 
     history = [json.loads(line) for line in log_path.read_text().splitlines()]
     val_rows = {row["step"]: row for row in history if "val/mse" in row}
     for snapshot in (first, final):
         assert val_rows[snapshot["step"]]["val/mse"] == pytest.approx(snapshot["val"]["mse"])
     scenarios = ["impact", "in_motion", "lift_off", "random"]
-    assert val_rows[2]["plots"] == val_rows[3]["plots"] == scenarios
-    assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
+    plots = {f"val_rollout_trajectory_plots/{name}" for name in scenarios}
+    video_section = "val_long_6_steps_rollout_videos" if media_error else "val_rollout_videos"
+    videos = {f"{video_section}/{name}" for name in scenarios}
+    if media_error:
+        plots |= {f"val_long_6_steps_rollout_trajectory_plots/{name}" for name in scenarios}
+    assert set(val_rows[2]["plots"]) == set(val_rows[3]["plots"]) == plots
+    assert {key for row in history if row["step"] == 2 for key in row["videos"]} == videos
+    assert {key for row in history if row["step"] == 3 for key in row["videos"]} == (videos if media_error else set())
     assert all(row["calibration"] == media_error and row["per_step"] for row in val_rows.values())
     assert all((row["predictive_nll"] is not None) == media_error for row in val_rows.values())
-    assert all(not row["holdout_windows"] for row in val_rows.values())
     kinds = ("aleatoric", "epistemic") if media_error else ("epistemic",)
-    for row in history:
-        split_name = "val" if "val/mse" in row else "test"
+    (test_row,) = [row for row in history if "test/mse" in row]
+    assert not test_row["holdout_scalars"] and not test_row["plots"] and not test_row["videos"]
+    for split_name, row in [("val", val_rows[2]), ("val", val_rows[3]), ("test", test_row)]:
         assert row["spearman"].keys() == {
             f"{split_name}_uncertainty_error_spearman_by_forecast_step/{kind}_step_{step}"
             for kind in kinds
             for step in (1, 2)
         }
         assert not row["spearman_summary"]
-    post_training = next(row for row in history if "test/mse" in row)
     scopes = [(f"val_scenario_{scenario}", 2) for scenario in scenarios]
     if media_error:
         scopes += [(f"val_long_6_steps_{scenario}", 6) for scenario in scenarios]
-    assert post_training["holdout_windows"].keys() == {f"{scope}/windows" for scope, _ in scopes}
-    best_step = torch.load(run_dir / "best.pt", map_location="cpu")["step"]
-    assert not any("_by_forecast_step/" in key for key in post_training["holdout_scalars"])
-    for scope, _ in scopes:
-        assert f"{scope}/mse" in post_training["holdout_scalars"]
-        assert post_training["holdout_scalars"][f"{scope}/checkpoint_step"] == best_step
-        assert f"{scope}/uncertainty_error_spearman_summary/epistemic_valid_steps" in post_training["holdout_scalars"]
+    assert val_rows[2]["holdout_windows"] == val_rows[3]["holdout_windows"]
+    for step, row in val_rows.items():
+        assert row["holdout_windows"].keys() == {f"{scope}/windows" for scope, _ in scopes}
+        assert not any("_by_forecast_step/" in key for key in row["holdout_scalars"])
+        for scope, _ in scopes:
+            assert f"{scope}/mse" in row["holdout_scalars"]
+            assert row["holdout_scalars"][f"{scope}/checkpoint_step"] == step
+            assert f"{scope}/uncertainty_error_spearman_summary/epistemic_valid_steps" in row["holdout_scalars"]
     if not media_error:
         assert "no complete windows for 250 forecast steps" in execution.stdout
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
-    assert any("test/mse" in row for row in history)
-    clips = list((run_dir / "videos").rglob("*.mp4"))
-    short_clips = [clip for clip in clips if clip.parent.name == "step_000002"]
-    long_clips = [clip for clip in clips if clip.parent.name == "long_6_steps"]
-    assert sorted(clip.stem for clip in short_clips) == scenarios
-    assert sorted(clip.stem for clip in long_clips) == (scenarios if media_error else [])
-    assert len(clips) == len(short_clips) + len(long_clips)
+    assert not list(run_dir.glob("eval_long_*.pt"))
+    video_dir = run_dir / "videos"
+    short_clips = [video_dir / f"step_000002/{scenario}.mp4" for scenario in scenarios]
+    long_clips = (
+        [video_dir / f"step_{step:06d}/long_6_steps/{scenario}.mp4" for step in (2, 3) for scenario in scenarios]
+        if media_error
+        else []
+    )
+    assert set(video_dir.rglob("*.mp4")) == set(short_clips + long_clips)
     assert (run_dir / "videos/step_000003/newton.log").exists()
     media_clips = list(run_dir.glob("wandb/offline-run-*/files/media/videos/**/*.mp4"))
     if media_error:
-        assert post_training["videos"] == scenarios
-        assert all(clip.parent.name == "val_long_6_steps_rollout_videos" for clip in media_clips)
         assert "could not copy the video into W&B media storage" in execution.stdout
-        saved = torch.load(next(run_dir.glob("eval_long_6_step_*.pt")), map_location="cpu")
-        best_state = torch.load(run_dir / "best.pt", map_location="cpu")
-        torch.testing.assert_close(saved["model"], best_state["model"])
-        assert saved["step"] == best_state["step"]
-        assert saved["long_rollout_steps"] == 6 and "optimizer" not in saved
-        assert sorted(saved["long_rollout_windows"]) == scenarios
-        for demo, start in saved["long_rollout_windows"].values():
+        assert first["long_rollout_steps"] == final["long_rollout_steps"] == 6
+        assert first["long_rollout_windows"] == final["long_rollout_windows"]
+        assert sorted(first["long_rollout_windows"]) == scenarios
+        for demo, start in first["long_rollout_windows"].values():
             assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 4
-    else:
-        assert not post_training["videos"]
-        assert not list(run_dir.glob("eval_long_*.pt"))
-    assert len(media_clips) == len(scenarios)
-    assert all(media_clip.read_bytes() == short_clips[0].read_bytes() for media_clip in media_clips)
+    logged_clips = long_clips if media_error else short_clips
+    assert len(media_clips) == len(logged_clips)
+    assert {clip.parent.name for clip in media_clips} == {video_section}
+    assert sorted(clip.read_bytes() for clip in media_clips) == sorted(clip.read_bytes() for clip in logged_clips)
     probe = subprocess.check_output(
         [
             "ffprobe",
@@ -297,47 +308,30 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert json.loads(probe)["streams"][0] == {"width": 1280, "height": 720, "r_frame_rate": "30/1"}
 
     validation = RWMDataset(recording, 2, 2, included_episodes=split["val"])
-    if media_error:
-        long_validation = validation.with_forecast_horizon(6)
-        indices = torch.randperm(len(long_validation), generator=torch.Generator().manual_seed(0))[:16].sort().values
-        long_pool = [long_validation[int(index)] for index in indices]
-        states = torch.stack([window["state"] for window in long_pool])
-        actions = torch.stack([window["action"] for window in long_pool])
-        choices = rollout_scenario_indices(states, validation.state_field_slices, 6, 2)
-        assert saved["long_rollout_windows"] == {
-            name: long_validation.window_location(int(indices[chosen[0]])) for name, chosen in choices.items()
-        }
-        chosen = choices["random"]
-        state_mean, state_std = saved["normalization"]["state"]
-        action_mean, action_std = saved["normalization"]["action"]
-        actual = (states[chosen] - state_mean) / state_std
-        model = SystemDynamicsEnsemble(OmegaConf.create(saved["config"]["world_model"]))
-        model.load_state_dict(saved["model"])
-        model.eval()
-        with torch.no_grad():
-            predicted = model.forecast(actual, (actions[chosen] - action_mean) / action_std, steps=6).mean
-        assert post_training["holdout_scalars"]["val_long_6_steps_random/mse"] == pytest.approx(
-            (predicted - actual[:, 2:]).square().mean().item()
-        )
     val_indices = (
         torch.randperm(len(validation), generator=torch.Generator().manual_seed(0))[:17].sort().values.tolist()
     )
     val_subset = Subset(validation, val_indices)
-    pool_indices = (
-        torch.randperm(len(val_subset), generator=torch.Generator().manual_seed(0))[:16].sort().values.tolist()
-    )
-    pool = [val_subset[index] for index in pool_indices]
-    expected_plots = pick_rollout_scenarios(
-        torch.stack([window["state"] for window in pool]),
-        torch.stack([window["action"] for window in pool]),
-        validation.state_field_slices,
-        num_windows=2,
-        history_horizon=2,
-    )
-    with h5py.File(recording, "r") as handle:
-        for scenario, (demo, start) in first["rollout_windows"].items():
-            recorded = handle[f"data/{demo}/{DEFAULT_STATE_FIELDS[0]}"][start : start + 4]
-            np.testing.assert_array_equal(expected_plots[scenario][0][0, :, :9], recorded)
+    forecast_pools = {"val_scenario": (val_subset, "rollout_windows", 2)}
+    if media_error:
+        forecast_pools["val_long_6_steps"] = (validation.with_forecast_horizon(6), "long_rollout_windows", 6)
+    scenario_inputs = {}
+    for section, (dataset, window_key, steps) in forecast_pools.items():
+        indices = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(0))[:16].sort().values.tolist()
+        pool = [dataset[index] for index in indices]
+        states = torch.stack([window["state"] for window in pool])
+        actions = torch.stack([window["action"] for window in pool])
+        choices = rollout_scenario_indices(states, validation.state_field_slices, 6, 2)
+        assert sorted(choices) == scenarios
+        expected_windows = {}
+        for name, picked in choices.items():
+            index = indices[picked[0]]
+            if isinstance(dataset, Subset):
+                expected_windows[name] = dataset.dataset.window_location(dataset.indices[index])
+            else:
+                expected_windows[name] = dataset.window_location(index)
+            scenario_inputs[f"{section}_{name}"] = (steps, {"state": states[picked], "action": actions[picked]})
+        assert first[window_key] == expected_windows
 
     batches = list(islice(DataLoader(val_subset, batch_size=4), 3))
     curves_by_step = {}
@@ -352,12 +346,27 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
 
         metrics, curves = evaluate(model, batches, normalize, loss_type, {"state": 1}, validation.state_field_slices)
         assert metrics["mse"] == pytest.approx(val_rows[snapshot["step"]]["val/mse"])
+        if snapshot["step"] == best["step"]:
+            test = RWMDataset(recording, 2, 2, included_episodes=split["test"])
+            test_batches = islice(DataLoader(test, batch_size=4), 3)
+            metrics, _ = evaluate(model, test_batches, normalize, loss_type, {"state": 1}, test.state_field_slices)
+            assert metrics["mse"] == pytest.approx(test_row["test/mse"])
         curves_by_step[snapshot["step"]] = curves
         expected_growth = {
             "all_states" if field == "all" else field: curve["mse"][-1] / curve["mse"][0]
             for field, curve in curves.items()
         }
         assert val_rows[snapshot["step"]]["growth"] == pytest.approx(expected_growth)
+        model.eval()
+        row = val_rows[snapshot["step"]]
+        for scope, (steps, windows) in scenario_inputs.items():
+            state, action = normalize(windows)
+            assert row["holdout_windows"][f"{scope}/windows"] == len(state)
+            with torch.no_grad():
+                forecast = model.forecast(state, action, steps=steps).mean
+            assert row["holdout_scalars"][f"{scope}/mse"] == pytest.approx(
+                (forecast - state[:, 2:]).square().mean().item()
+            )
 
     media = next(run_dir.glob("wandb/offline-run-*/files/media"))
     assert not list(media.rglob("*.table.json"))
@@ -391,37 +400,31 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert {path.name for path in plotly.iterdir() if "_scenario_" in path.name or "_long_" in path.name} == {
         scope for scope, _ in scopes
     }
-    for scope, steps in scopes:
-        assert list((plotly / scope).rglob("*_3_*.plotly.json"))
-        assert not list((plotly / scope).rglob("*_2_*.plotly.json"))
+    for step, row in val_rows.items():
+        for scope, steps in scopes:
 
-        def read_curve(name, scope=scope, steps=steps):
-            path = next(plotly.glob(f"{scope}/{name}_3_*.plotly.json"))
-            traces = json.loads(path.read_text())["data"]
-            if name.startswith("forecast_mse_over_horizon/"):
-                assert [trace["name"] for trace in traces] == [f"Step {best_step}"]
-            trace = traces[0]
-            assert trace["x"] == list(range(1, steps + 1))
-            return trace["y"]
+            def read_traces(name, scope=scope, steps=steps, step=step):
+                path = next(plotly.glob(f"{scope}/{name}_{step}_*.plotly.json"))
+                traces = json.loads(path.read_text())["data"]
+                for trace in traces:
+                    assert trace["x"] == list(range(1, steps + 1))
+                return traces
 
-        read_curve("forecast_mse_over_horizon/robot_joint_position")
-        read_curve("mse_growth_over_horizon/growth_curves")
-        spearman_path = next(
-            plotly.glob(f"{scope}/uncertainty_error_spearman_by_forecast_step/over_horizon_3_*.plotly.json")
-        )
-        for trace in json.loads(spearman_path.read_text())["data"]:
-            assert trace["x"] == list(range(1, steps + 1))
-            valid = [value for value in trace["y"] if value is not None]
-            prefix = f"{scope}/uncertainty_error_spearman_summary/{trace['name'].lower()}"
-            assert post_training["holdout_scalars"][f"{prefix}_valid_steps"] == len(valid)
-            mean = post_training["holdout_scalars"].get(f"{prefix}_mean")
-            assert mean == (pytest.approx(np.mean(valid)) if valid else None)
-        read_curve("forecast_calibration_over_horizon/mse_vs_variance")
-        if media_error:
-            read_curve("forecast_calibration_over_horizon/coverage_1sigma")
-            nll = np.array(read_curve("sampled_predictive_nll/over_horizon"))
-            density = read_curve("sampled_predictive_nll/relative_density_over_horizon")
-            assert density == pytest.approx(100 * np.exp((nll[0] - nll) / 31))
+            mse = read_traces("forecast_mse_over_horizon/robot_joint_position")
+            assert [trace["name"] for trace in mse] == [f"Step {step}"]
+            read_traces("mse_growth_over_horizon/growth_curves")
+            for trace in read_traces("uncertainty_error_spearman_by_forecast_step/over_horizon"):
+                valid = [value for value in trace["y"] if value is not None]
+                prefix = f"{scope}/uncertainty_error_spearman_summary/{trace['name'].lower()}"
+                assert row["holdout_scalars"][f"{prefix}_valid_steps"] == len(valid)
+                mean = row["holdout_scalars"].get(f"{prefix}_mean")
+                assert mean == (pytest.approx(np.mean(valid)) if valid else None)
+            read_traces("forecast_calibration_over_horizon/mse_vs_variance")
+            if media_error:
+                read_traces("forecast_calibration_over_horizon/coverage_1sigma")
+                nll = np.array(read_traces("sampled_predictive_nll/over_horizon")[0]["y"])
+                density = read_traces("sampled_predictive_nll/relative_density_over_horizon")[0]["y"]
+                assert density == pytest.approx(100 * np.exp((nll[0] - nll) / 31))
     for field in ["all_states", *validation.state_field_slices]:
         chart_path = next(plotly.glob(f"val_forecast_mse_over_horizon/{field}_3_*.plotly.json"))
         chart = json.loads(chart_path.read_text())

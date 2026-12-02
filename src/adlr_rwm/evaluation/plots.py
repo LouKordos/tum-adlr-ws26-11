@@ -75,8 +75,10 @@ def rollout_figure(
     nothing has to be closed and no backend is needed.
     """
     model.eval()
+    H = model.history_horizon
+    F = state.shape[1] - H
     with fixed_rng(model.device):
-        forecast = model.sample_forecast(*normalize({"state": state, "action": action}), num_particles)
+        forecast = model.sample_forecast(*normalize({"state": state, "action": action}), num_particles, steps=F)
         drawn = torch.stack([torch.randperm(num_particles)[:num_trajectories] for _ in range(len(state))])
     model.train()
     state_mean, state_std = stats["state"]
@@ -86,7 +88,6 @@ def rollout_figure(
     particles = (particles * state_std + state_mean).cpu().numpy()  # [windows, num_trajectories, F, state_dim]
     state = state.cpu().numpy()
 
-    H, F = model.history_horizon, model.forecast_horizon
     t_history, t_forecast = np.arange(-H + 1, 1), np.arange(0, F + 1)  # step 0: last history step
     fig = Figure(figsize=(4 * len(dims), 2.4 * len(state)), dpi=dpi, layout="constrained")
     axes = fig.subplots(len(state), len(dims), squeeze=False)

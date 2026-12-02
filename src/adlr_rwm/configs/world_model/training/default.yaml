@@ -62,12 +62,12 @@ logging:
   sampled_eval:               # Monte Carlo rollouts (sample_forecast): calibration of the uncertainty propagated over the rollout
     windows: 2048             # fixed subset for periodic validation (0 = disable sampled eval at all scopes)
     particles_per_head: 12    # particles per window = particles_per_head * ensemble_size
-  scenario_eval_windows: 128  # maximum windows per scenario in post-training validation (0 = off)
+  scenario_eval_windows: 128  # maximum metric windows per scenario at each validation (0 = off)
   long_horizon_eval:
-    steps: 200                # fixed forecast steps for post-training validation scenarios (0 = off)
+    steps: 200                # fixed forecast steps for long scenario metrics, plots and videos at each validation (0 = off)
     windows: 256              # fixed scenario pool. Each window needs history + forecast rows.
   rollout_plots:              # example val windows plotted at every evaluation to compare ground truth, prediction, and sigma bands
-    num_windows: 3            # per scenario: lift_off, in_motion, impact, random (see pick_rollout_scenarios). 0 = off
+    num_windows: 3            # per scenario: lift_off, in_motion, impact, random (see rollout_scenario_indices). 0 = off
     pool_windows: 2048        # pool for short-horizon scenario metrics, trajectory plots and videos
     particles_per_head: 200   # more than sampled_eval because the CI bands of a single window are obv not averaged over windows
     trajectories: 5           # number of randomly drawn particles plotted as lines
