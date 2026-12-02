@@ -28,7 +28,12 @@ from adlr_rwm.evaluation import (
     mse_and_variance_over_forecast_steps,
     rollout_figure,
 )
-from adlr_rwm.evaluation.plots import mse_growth_over_forecast_steps, mse_over_forecast_steps, rollout_scenario_indices
+from adlr_rwm.evaluation.plots import (
+    mse_growth_over_forecast_steps,
+    mse_over_forecast_steps,
+    predictive_nll_over_forecast_steps,
+    rollout_scenario_indices,
+)
 from adlr_rwm.evaluation.video import render_evaluation_video
 from adlr_rwm.models import LOSS_TERMS, SystemDynamicsEnsemble
 
@@ -257,6 +262,12 @@ def main(cfg: DictConfig) -> None:
             source = f"{num_particles} particles x {len(sampled_windows[0])} windows"
             charts |= mse_and_variance_over_forecast_steps(sampled_curves, step, source)
             charts |= coverage_over_forecast_steps(sampled_curves, step, source)
+            predictive_nll = sampled.pop("predictive_nll", None)
+            if predictive_nll is not None:
+                logged["val_sampled_predictive_nll/mean"] = predictive_nll
+                charts["sampled_predictive_nll/over_horizon"] = predictive_nll_over_forecast_steps(
+                    sampled_curves["all"]["predictive_nll"], step, source
+                )
             logged |= {f"val_sampled_forecast_calibration/{key}": value for key, value in sampled.items()}
         else:
             charts |= mse_and_variance_over_forecast_steps(curves, step, "forecast(): single-step variance")

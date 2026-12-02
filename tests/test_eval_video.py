@@ -92,6 +92,7 @@ def record_log(self, data, step=None, **kwargs):
                          if key.startswith('val_mse_growth_over_horizon/') and isinstance(value, float)}
         row['calibration'] = 'val_sampled_forecast_calibration/coverage_1sigma' in data
         row['per_step'] = 'val_mse_by_forecast_step/mse_step_1' in data
+        row['predictive_nll'] = data.get('val_sampled_predictive_nll/mean')
         with Path(os.environ['TEST_LOG']).open('a') as file:
             file.write(json.dumps(row) + '\\n')
 
@@ -209,6 +210,7 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     assert val_rows[2]["plots"] == val_rows[3]["plots"] == scenarios
     assert val_rows[2]["videos"] == ([] if media_error else scenarios) and not val_rows[3]["videos"]
     assert all(row["calibration"] == media_error and row["per_step"] for row in val_rows.values())
+    assert all((row["predictive_nll"] is not None) == media_error for row in val_rows.values())
     assert first["rollout_windows"] == final["rollout_windows"]
     for demo, start in first["rollout_windows"].values():
         assert f"{recording.name}:{demo}" in split["val"] and demo != short_demo and 0 <= start <= 8
@@ -285,6 +287,11 @@ def test_training_retains_every_eval_and_logs_only_finished_video(tmp_path, medi
     )
     calibration = plotly / "val_forecast_calibration_over_horizon"
     assert bool(list(calibration.glob("coverage_1sigma_3_*.plotly.json"))) == media_error
+    if media_error:
+        nll_path = next(plotly.glob("val_sampled_predictive_nll/over_horizon_3_*.plotly.json"))
+        nll_curve = json.loads(nll_path.read_text())["data"][0]["y"]
+        assert len(nll_curve) == 2 and np.isfinite(nll_curve).all()
+        assert val_rows[3]["predictive_nll"] == pytest.approx(np.mean(nll_curve))
     for field in ["all_states", *validation.state_field_slices]:
         chart_path = next(plotly.glob(f"val_forecast_mse_over_horizon/{field}_3_*.plotly.json"))
         chart = json.loads(chart_path.read_text())

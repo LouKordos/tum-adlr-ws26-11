@@ -121,16 +121,23 @@ def evaluate_sampled(
     Metrics: coverage_{1sigma,2sigma}[_<field>], mean over windows, forecast steps and dims.
     Curves: {"all" or state field: {"mse", "variance", "aleatoric_var", "epistemic_var", "coverage_1sigma",
     "coverage_2sigma": one value per forecast step}}, mean over windows and dims, in normalized units.
+    Predictive NLL, when available, scores the full state vector in nats. Its curve is averaged over windows and
+    stored under "all", and its scalar metric also averages over forecast steps.
     """
     model.eval()
     sums = defaultdict(float)  # each [forecast step, state dim], summed over windows
+    nll_sum = None  # [forecast step], summed over windows
     chunk = max(1, MAX_PARTICLE_ROWS // num_particles)
     with fixed_rng(model.device):
         for start in range(0, len(state), chunk):
             x_state, x_action = normalize(
                 {"state": state[start : start + chunk], "action": action[start : start + chunk]}
             )
-            forecast = model.sample_forecast(x_state, x_action, num_particles)
+            forecast = model.sample_forecast(x_state, x_action, num_particles, score_targets=True)
+            nll = forecast.predictive_nll
+            if nll is not None:
+                batch_nll = nll.sum(dim=0)
+                nll_sum = batch_nll if nll_sum is None else nll_sum + batch_nll
             err = (forecast.mean - x_state[:, model.history_horizon :]).square()
             sums["mse"] = sums["mse"] + err.sum(dim=0)
             for name in ("variance", "aleatoric_var", "epistemic_var"):
@@ -150,4 +157,8 @@ def evaluate_sampled(
         for z in GAUSSIAN_COVERAGE
         for group, dims in groups.items()
     }
+    if nll_sum is not None:
+        nll_by_step = nll_sum / len(state)
+        curves["all"]["predictive_nll"] = nll_by_step.tolist()
+        metrics["predictive_nll"] = nll_by_step.mean().item()
     return metrics, curves

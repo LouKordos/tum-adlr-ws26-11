@@ -217,3 +217,12 @@ def coverage_over_forecast_steps(
         )
         for z, share in GAUSSIAN_COVERAGE.items()
     }
+
+
+def predictive_nll_over_forecast_steps(nll: list[float], step: int, source: str) -> wandb.Plotly:
+    """Negative log density of the observed full state vector for each forecast step."""
+    return _horizon_chart(
+        {"Predictive NLL": nll},
+        f"Sampled predictive NLL · Step {step:,} ({source})",
+        "Nats per full state vector (normalized coordinates)",
+    )

@@ -13,6 +13,7 @@
 # We should consider if this is worth integrating (the source repo doesn't)
 
 
+from math import log, tau
 from typing import NamedTuple
 
 import torch
@@ -53,6 +54,8 @@ class SampledForecast(NamedTuple):
     var: torch.Tensor  # [B, F, state_dim] variance over the particles: the propagated predictive variance
     aleatoric_var: torch.Tensor  # [B, F, state_dim] variance within each head's particles, mean over heads
     epistemic_var: torch.Tensor  # [B, F, state_dim] variance between the heads' particle means
+    # Keep one return type for all calls. The score is absent when disabled or the heads are deterministic.
+    predictive_nll: torch.Tensor | None = None  # [B, F] in nats per normalized full state vector
 
 
 class SystemDynamicsEnsemble(nn.Module):
@@ -409,7 +412,7 @@ class SystemDynamicsEnsemble(nn.Module):
         return Forecast(*(torch.stack(values, dim=1) for values in zip(*per_step)))
 
     def sample_forecast(
-        self, state_batch, action_batch, num_particles: int, steps: int | None = None
+        self, state_batch, action_batch, num_particles: int, steps: int | None = None, *, score_targets: bool = False
     ) -> SampledForecast:
         """Monte Carlo forecast: num_particles sampled rollouts per window (trajectory sampling, as in PETS).
 
@@ -417,11 +420,21 @@ class SystemDynamicsEnsemble(nn.Module):
         At each step its head predicts mean and std, the next state is drawn from that Gaussian and fed back. The
         spread of the particles is the predictive uncertainty propagated through the rollout, which forecast() can't
         show because it feeds back the mean. Same inputs and action indexing as forecast().
+        With score_targets=True, populate predictive_nll for the full state vector in normalized coordinates.
+        At each step, the score uses the equally weighted mixture of the particles' conditional diagonal Gaussians.
+        The step-1 density is exact. Later steps estimate the density from sampled histories. Future observations
+        only enter the score. The NLL is None for deterministic heads.
         """
         steps = self.forecast_horizon if steps is None else steps
         B, K, E, H = len(state_batch), num_particles, self.ensemble_size, self.history_horizon
         assert K % E == 0 and K > E, f"num_particles ({K}) must be a multiple of the ensemble size ({E}), above it"
         assert action_batch.shape[1] >= H + steps, f"{steps} forecast steps need {H + steps} actions"
+        targets = None
+        if score_targets and all(head.output_std for head in self.state_heads):
+            if state_batch.shape[1] < H + steps:
+                raise ValueError(f"Predictive NLL requires {steps} observed future states after the history")
+            targets = state_batch[:, H : H + steps]
+        nll = []
         head = torch.arange(K, device=state_batch.device) % E  # particle k uses head k % E
         rows, row_head = torch.arange(B * K, device=state_batch.device), head.repeat(B)
         self.reset()
@@ -442,6 +455,13 @@ class SystemDynamicsEnsemble(nn.Module):
                     x_action_batch = action_batch[:, i + 1 : H + i + 1]
                 means, stds = self._state_head_outputs(x_state_batch, x_action_batch)  # [ensemble, B*K, state_dim]
             mean, std = means[row_head, rows], stds[row_head, rows]  # each particle's own head
+            if targets is not None:
+                # Score narrow Gaussians in float64 so distant observations can still get a finite NLL.
+                scales = std.reshape(B, K, -1).double()
+                residual = (targets[:, i, None].double() - mean.reshape(B, K, -1)) / scales
+                # Sum coordinates within a component before mixing. Each particle predicts a whole state.
+                log_density = (-0.5 * (residual.square() + log(tau)) - scales.log()).sum(dim=-1)
+                nll.append(log(K) - log_density.logsumexp(dim=1))
             sample = mean + std * torch.randn_like(mean)
             samples.append(sample)
             if self.base_cfg.type in ["rnn", "rssm"]:
@@ -462,6 +482,7 @@ class SystemDynamicsEnsemble(nn.Module):
             var=aleatoric_var + epistemic_var,
             aleatoric_var=aleatoric_var,
             epistemic_var=epistemic_var,
+            predictive_nll=torch.stack(nll, dim=1) if nll else None,
         )
 
     def compute_auxiliary_loss(
