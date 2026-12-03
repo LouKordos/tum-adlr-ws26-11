@@ -1,9 +1,10 @@
 # Run with `uv run just <recipe>` (just is a dev dependency), list recipes with `uv run just`.
-# Extra arguments are passed to the script unchanged, e.g. `uv run just train world_model.training.num_epochs=20`.
+# Extra arguments are passed to the script unchanged.
 
 set positional-arguments
 
-# `train` runs every combination of these, e.g. `uv run just seeds=0 losses=gaussian_nll train` for a single run
+# `train` runs every seed/loss combination and requires both HDF5 paths:
+# uv run just train world_model.training.dataset.data_dir="$REC" world_model.training.logging.ood_recording="$RL_REC"
 seeds := "0"
 losses := "gaussian_nll,mse"
 # How many runs train at the same time, e.g. `uv run just parallel=3 train` (each needs its own GPU memory and RAM)

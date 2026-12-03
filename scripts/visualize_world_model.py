@@ -107,6 +107,7 @@ selection.add_argument(
     help="Replay the checkpoint's long validation windows, with one continuous forecast per window.",
 )
 parser.add_argument("--num_episodes", type=int, default=4, help="Number of random episodes (default: 4).")
+parser.add_argument("--ood", action="store_true", help="Replay the checkpoint's held-out RL recording.")
 parser.add_argument("--seed", type=int, default=0, help="Seed for picking the random episodes (default: 0).")
 parser.add_argument(
     "--mode", choices=("chunked", "free"), default="chunked", help="Prediction mode, see the module docstring."
@@ -152,6 +153,8 @@ add_launcher_args(parser)
 args_cli = parser.parse_args()
 if args_cli.speed <= 0:
     parser.error("--speed must be positive")
+if args_cli.ood and not (args_cli.eval_windows or args_cli.long_eval_windows):
+    parser.error("--ood requires --eval_windows or --long_eval_windows")
 
 import os
 
@@ -252,13 +255,17 @@ def load_world_model(checkpoint: dict, device: str) -> tuple[SystemDynamicsEnsem
     return model, stats
 
 
-def find_recording(checkpoint: dict) -> Path:
-    """Path of the .hdf5 recording the checkpoint was trained on (same lookup as train_world_model.py)."""
+def find_recording(checkpoint: dict, *, ood: bool = False) -> Path:
+    """Resolve the saved source or OOD recording path."""
     training_cfg = checkpoint["config"]["world_model"]["training"]
-    data_dir = Path(training_cfg["dataset"]["data_dir"])
-    data_dir = data_dir if data_dir.is_absolute() else REPO_ROOT / data_dir
-    # data_dir is either the recording itself or a directory; then the split config names the file it used
-    return data_dir if data_dir.is_file() else data_dir / training_cfg["split"]["recording"]
+    if ood:
+        path = training_cfg.get("logging", {}).get("ood_recording")
+        if not path:
+            raise SystemExit("No OOD recording configured in the checkpoint")
+        return REPO_ROOT / Path(path).expanduser()
+    path = REPO_ROOT / Path(training_cfg["dataset"]["data_dir"]).expanduser()
+    # Older training configs allowed a directory and saved the selected filename in the split metadata.
+    return path / training_cfg["split"]["recording"] if path.is_dir() else path
 
 
 def read_task_name(recording: Path) -> str | None:
@@ -611,10 +618,11 @@ def main() -> None:
     H, F = model.history_horizon, model.forecast_horizon
     mode = args_cli.mode
 
-    recording = find_recording(checkpoint)
-    split = json.loads((run_dir / "split.json").read_text())
+    recording = find_recording(checkpoint, ood=args_cli.ood)
     if args_cli.eval_windows or args_cli.long_eval_windows:
         window_key = "long_rollout_windows" if args_cli.long_eval_windows else "rollout_windows"
+        if args_cli.ood:
+            window_key = f"ood_{window_key}"
         windows = checkpoint.get(window_key)
         if not windows:
             kind = "long validation" if args_cli.long_eval_windows else "validation"
@@ -626,6 +634,7 @@ def main() -> None:
             mode = "free"  # Match the open-loop long evaluation from a single history.
         playbacks = [(f"{recording.name}:{demo}", start, scenario) for scenario, (demo, start) in windows.items()]
     else:
+        split = json.loads((run_dir / "split.json").read_text())
         playbacks = [(episode_id, 0, None) for episode_id in choose_episodes(split, recording)]
 
     task = args_cli.task or read_task_name(recording)
@@ -703,6 +712,8 @@ def main() -> None:
         rows_per_frame = args_cli.speed * data_fps / fps
 
         name = f"{checkpoint_path.stem}_{args_cli.renderer}_" + (f"{mode}_{layout}" if args_cli.ghost else "recording")
+        if args_cli.ood:
+            name += "_ood_rl"
         if args_cli.long_eval_windows:
             name += f"_long_{F}_steps"
         if args_cli.speed != 1:
@@ -718,9 +729,9 @@ def main() -> None:
                     continue
                 demo = episode_id.split(":")[1]
                 info = dataset._episodes[episode_index[episode_id]]
-                in_split = next((name for name, ids in split.items() if episode_id in ids), "unknown split")
                 outcome = "success" if info.success else "failure"
                 if scenario is not None:
+                    in_split = "ood_rl" if args_cli.ood else "val"
                     if not re.fullmatch(r"[a-z_]+", scenario):
                         raise ValueError(f"Invalid rollout scenario name: {scenario!r}")
                     stop = start + H + F
@@ -729,6 +740,7 @@ def main() -> None:
                     path = output_dir / f"{scenario}.mp4"
                     span = f"rows {start}:{stop}"
                 else:
+                    in_split = next((name for name, ids in split.items() if episode_id in ids), "unknown split")
                     stop = info.length
                     path = output_dir / f"{in_split}_{demo}_{outcome}.mp4"
                     span = f"{stop} steps"

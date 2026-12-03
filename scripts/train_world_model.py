@@ -43,6 +43,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 log = logging.getLogger(__name__)
 
 
+def recording_path(value: str | None, config_key: str) -> Path:
+    """Resolve a configured recording file relative to the project root."""
+    if not value:
+        raise ValueError(f"{config_key} requires an HDF5 recording file path")
+    path = REPO_ROOT / Path(value).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"{config_key} requires a recording file, got {path}")
+    return path
+
+
 def hms(seconds: float) -> timedelta:
     return timedelta(seconds=int(seconds))
 
@@ -71,25 +81,15 @@ def wandb_keys(split: str, metrics: dict[str, float], scope: str | None = None) 
     return logged
 
 
-def log_validation(
-    run,
-    metrics: dict,
-    step: int,
-    clips: dict[str, Path],
-    *,
-    video_section: str = "val_rollout_videos",
-) -> None:
-    if clips:
-        try:
-            videos = {
-                f"{video_section}/{scenario}": wandb.Video(clip, caption=f"Checkpoint step {step}, {scenario}")
-                for scenario, clip in clips.items()
-            }
-            run.log({**metrics, **videos}, step=step)
-            return
-        except (OSError, ValueError, wandb.errors.Error) as exc:
-            log.warning("Could not log validation videos at step %d to W&B: %s", step, exc)
-    run.log(metrics, step=step)
+def log_validation_videos(run, step: int, clips: dict[str, Path], video_section: str) -> None:
+    try:
+        videos = {
+            f"{video_section}/{scenario}": wandb.Video(clip, caption=f"Checkpoint step {step}, {scenario}")
+            for scenario, clip in clips.items()
+        }
+        run.log(videos, step=step)
+    except (OSError, ValueError, wandb.errors.Error) as exc:
+        log.warning("Could not log validation videos at step %d to W&B: %s (%s)", step, exc, video_section)
 
 
 @hydra.main(config_path="../src/adlr_rwm/configs", config_name="config")
@@ -102,10 +102,10 @@ def main(cfg: DictConfig) -> None:
     device = torch.device(wm.device)
     video = tr.logging.rollout_video
 
-    data_dir = Path(tr.dataset.data_dir)
-    data_dir = data_dir if data_dir.is_absolute() else REPO_ROOT / data_dir
-    recordings = [data_dir] if data_dir.is_file() else sorted(data_dir.glob("*.hdf5"))
-    recording = recordings[0]
+    recording = recording_path(tr.dataset.data_dir, "world_model.training.dataset.data_dir")
+    ood_recording = recording_path(tr.logging.ood_recording, "world_model.training.logging.ood_recording")
+    if ood_recording.samefile(recording):
+        raise ValueError("OOD evaluation requires a recording separate from the training recording")
 
     split = make_split(recording, tr.split.val_fraction, tr.split.test_fraction, tr.split.seed)
     dataset_kwargs = {key: value for key, value in tr.dataset.items() if key != "data_dir"}
@@ -210,11 +210,13 @@ def main(cfg: DictConfig) -> None:
     long_horizon = tr.logging.long_horizon_eval
     enable_scenarios = scenario_limit or plots.num_windows or video.enabled
 
-    def load_scenarios(dataset, pool_size):
+    scenario_groups = {}
+
+    def load_scenarios(dataset, pool_size, *, ood=False, long=False):
         """Pick fixed windows for each scenario. The first window is also used for video playback."""
         pool_indices, (states, actions) = load_random_windows(dataset, pool_size)
         count = max(1, scenario_limit, plots.num_windows)
-        scenarios = rollout_scenario_indices(states, field_slices, count, wm.history_horizon)
+        scenarios = rollout_scenario_indices(states, field_slices, count, wm.history_horizon, include_fast_descent=ood)
         source = dataset.dataset if isinstance(dataset, Subset) else dataset
         windows, locations = {}, {}
         for name, chosen in scenarios.items():
@@ -223,26 +225,47 @@ def main(cfg: DictConfig) -> None:
             if isinstance(dataset, Subset):
                 index = dataset.indices[index]
             locations[name] = source.window_location(index)
-        return windows, locations
+        scenario_groups[ood, long] = windows, locations
 
-    rollout_windows, playback_windows = {}, {}
     if plots.pool_windows and enable_scenarios:
         with torch.random.fork_rng(devices=[], enabled=not (plots.num_windows or video.enabled)):
-            rollout_windows, playback_windows = load_scenarios(eval_sets["val"], plots.pool_windows)
+            load_scenarios(eval_sets["val"], plots.pool_windows)
 
-    long_windows, long_playback = {}, {}
-    if enable_scenarios and long_horizon.steps and long_horizon.windows:
-        if long_horizon.steps <= wm.forecast_horizon:
-            log.warning("Skipping long validation: %d steps must exceed the training horizon", long_horizon.steps)
-        else:
-            long_dataset = datasets["val"].with_forecast_horizon(long_horizon.steps)
-            if not len(long_dataset):
-                log.warning("Skipping long validation: no complete windows for %d forecast steps", long_horizon.steps)
-            else:
-                # Constructing the pool iterates a loader, which would otherwise advance the training RNG.
-                with torch.random.fork_rng(devices=[]):
-                    long_windows, long_playback = load_scenarios(long_dataset, long_horizon.windows)
-                log.info("Long validation (%d steps) scenarios: %s", long_horizon.steps, ", ".join(long_windows))
+    def load_long_scenarios(dataset, *, ood=False):
+        long_dataset = dataset.with_forecast_horizon(long_horizon.steps)
+        source = "OOD" if ood else "validation"
+        if not len(long_dataset):
+            log.warning("Skipping long %s: no complete windows for %d forecast steps", source, long_horizon.steps)
+            return
+        load_scenarios(long_dataset, long_horizon.windows, ood=ood, long=True)
+        log.info(
+            "Long %s (%d steps) scenarios: %s", source, long_horizon.steps, ", ".join(scenario_groups[ood, True][0])
+        )
+
+    long_enabled = bool(long_horizon.windows and long_horizon.steps > wm.forecast_horizon)
+    if enable_scenarios and long_horizon.windows and long_horizon.steps and not long_enabled:
+        log.warning("Skipping long validation: %d steps must exceed the training horizon", long_horizon.steps)
+    # Iterating the extra pool loaders must not advance the RNG used for training.
+    with torch.random.fork_rng(devices=[]):
+        if enable_scenarios and long_enabled:
+            load_long_scenarios(datasets["val"])
+        if enable_scenarios and (plots.pool_windows or long_enabled):
+            # Scan all episode lengths and states as needed for a small evaluation pool.
+            ood_kwargs = {**dataset_kwargs, "preload": False, "only_successful": False}
+            ood_dataset = RWMDataset(ood_recording, wm.history_horizon, wm.forecast_horizon, **ood_kwargs)
+            if ood_dataset.state_field_slices != field_slices or ood_dataset.action_dim != train_set.action_dim:
+                raise ValueError(f"OOD recording {ood_recording} has incompatible state or action dimensions")
+            log.info("OOD recording %s: %d standard-horizon candidate windows", ood_recording, len(ood_dataset))
+            if plots.pool_windows:
+                load_scenarios(ood_dataset, plots.pool_windows, ood=True)
+            if long_enabled:
+                load_long_scenarios(ood_dataset, ood=True)
+            ood_dataset.close()
+            del ood_dataset
+
+    def scenario_label(ood, long):
+        prefix = "ood_rl" if ood else "val"
+        return f"{prefix}_long_{long_horizon.steps}_steps" if long else prefix
 
     optimizers = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}
     optimizer = optimizers[tr.optimizer.type](
@@ -348,9 +371,12 @@ def main(cfg: DictConfig) -> None:
         eval_start = time.perf_counter()
         val_batches = islice(loaders["val"], tr.limit_batches)
         val, curves = evaluate(model, val_batches, normalize, tr.loss.type, loss_weights, field_slices)
-        playback = {"rollout_windows": playback_windows}
-        if long_playback:
-            playback.update(long_rollout_steps=long_horizon.steps, long_rollout_windows=long_playback)
+        playback = {"rollout_windows": {}}
+        for (ood, long), (_, locations) in scenario_groups.items():
+            window_key = "long_rollout_windows" if long else "rollout_windows"
+            playback[f"ood_{window_key}" if ood else window_key] = locations
+            if long:
+                playback["long_rollout_steps"] = long_horizon.steps
         checkpoint = save_checkpoint(f"eval_step_{step:06d}.pt", training_state=False, val=val, **playback)
         is_best = val[tr.checkpoint.best_metric] < best
         if is_best:
@@ -363,12 +389,10 @@ def main(cfg: DictConfig) -> None:
 
         logged = forecast_logs(val, curves, sampled_windows)
         logged["epoch"] = epoch
-        long_label = f"val_long_{long_horizon.steps}_steps"
         particles = plots.particles_per_head * wm.ensemble_size
-        for windows_by_scenario, metric_prefix, plot_section in (
-            (rollout_windows, "val_scenario", "val_rollout_trajectory_plots"),
-            (long_windows, long_label, f"{long_label}_rollout_trajectory_plots"),
-        ):
+        for (ood, long), (windows_by_scenario, _) in scenario_groups.items():
+            label = scenario_label(ood, long)
+            metric_prefix = label if long else f"{label}_scenario"
             for scenario, (states, actions) in windows_by_scenario.items():
                 if scenario_limit:
                     windows = (states[:scenario_limit], actions[:scenario_limit])
@@ -380,33 +404,30 @@ def main(cfg: DictConfig) -> None:
                     caption = (
                         f"step {step}, {scenario}. Bands: ±1σ/±2σ over {particles} sampled rollouts (sample_forecast)"
                     )
-                    logged[f"{plot_section}/{scenario}"] = wandb.Image(figure_to_array(fig), caption=caption)
-        output_dir = run_dir / "videos" / f"step_{step:06d}"
-        clips = {}
-        if video.enabled and playback_windows:
-            clips = render_evaluation_video(
-                REPO_ROOT / "scripts" / "visualize_world_model.py",
-                checkpoint,
-                output_dir,
-                scenarios=playback_windows.keys(),
-                device=device,
-                renderer=video.renderer,
-                timeout_seconds=video.timeout_seconds,
-            )
-        log_validation(run, logged, step, clips)
-        if video.enabled and long_playback:
-            long_clips = render_evaluation_video(
-                REPO_ROOT / "scripts" / "visualize_world_model.py",
-                checkpoint,
-                output_dir / f"long_{long_horizon.steps}_steps",
-                scenarios=long_playback.keys(),
-                device=device,
-                renderer=video.renderer,
-                timeout_seconds=video.timeout_seconds,
-                long_eval_windows=True,
-            )
-            if long_clips:
-                log_validation(run, {}, step, long_clips, video_section=f"{long_label}_rollout_videos")
+                    logged[f"{label}_rollout_trajectory_plots/{scenario}"] = wandb.Image(
+                        figure_to_array(fig), caption=caption
+                    )
+        run.log(logged, step=step)
+        if video.enabled:
+            for (ood, long), (_, locations) in scenario_groups.items():
+                output_dir = run_dir / "videos" / f"step_{step:06d}"
+                if ood:
+                    output_dir /= "ood_rl"
+                if long:
+                    output_dir /= f"long_{long_horizon.steps}_steps"
+                clips = render_evaluation_video(
+                    REPO_ROOT / "scripts" / "visualize_world_model.py",
+                    checkpoint,
+                    output_dir,
+                    scenarios=locations.keys(),
+                    device=device,
+                    renderer=video.renderer,
+                    timeout_seconds=video.timeout_seconds,
+                    long_eval_windows=long,
+                    ood=ood,
+                )
+                if clips:
+                    log_validation_videos(run, step, clips, f"{scenario_label(ood, long)}_rollout_videos")
         steps = " ".join(f"{val[f'mse_step_{k + 1}']:.3g}" for k in range(wm.forecast_horizon))
         fields = " ".join(f"{name} {val[f'mse_{name}']:.3g}" for name in field_slices)
         if sampled_windows is not None:

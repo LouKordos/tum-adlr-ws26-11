@@ -83,6 +83,7 @@ def render_evaluation_video(
     renderer: str,
     timeout_seconds: float,
     long_eval_windows: bool = False,
+    ood: bool = False,
 ) -> dict[str, Path]:
     """Render the checkpoint's scenario windows in one session and publish the finished clips."""
     expected = {f"{name}.mp4": name for name in scenarios}
@@ -110,6 +111,8 @@ def render_evaluation_video(
                         "--output_dir", attempt, "--width", "1280", "--height", "720", "--fps", "30",
                     ]
                     # fmt: on
+                    if ood:
+                        command.append("--ood")
                     try:
                         status = _run_renderer(command, render_log, lock_fd, attempt_deadline)
                     except subprocess.TimeoutExpired:

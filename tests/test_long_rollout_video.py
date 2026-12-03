@@ -18,25 +18,41 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "visualize_world_mode
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg tools are required")
 @pytest.mark.parametrize(("selection", "steps"), [("--eval_windows", 32), ("--long_eval_windows", 200)])
-def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkeypatch, selection, steps):
+@pytest.mark.parametrize("ood", [False, True])
+def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkeypatch, selection, steps, ood):
     history, start = 3, 5
-    recording = tmp_path / "recording.hdf5"
+    source_recording = tmp_path / "recording.hdf5"
     field = "states/articulation/robot/joint_position"
     values = np.arange(start + history + steps + 1, dtype=np.float32)[:, None]
-    with h5py.File(recording, "w") as handle:
-        handle.create_dataset(f"data/demo_0/{field}", data=values)
-        handle.create_dataset("data/demo_0/actions", data=values)
+    with h5py.File(source_recording, "w") as handle:
+        handle.create_dataset(f"data/demo_0/{field}", data=values - 1000 if ood else values)
+        handle.create_dataset("data/demo_0/actions", data=values - 1000 if ood else values)
     (tmp_path / "split.json").write_text(json.dumps({"val": ["recording.hdf5:demo_0"]}))
+    training = {"dataset": {"data_dir": str(source_recording), "state_fields": [field]}}
+    if not ood and selection == "--long_eval_windows":
+        training["dataset"]["data_dir"] = str(tmp_path)
+        training["split"] = {"recording": source_recording.name}
     checkpoint = {
-        "config": {"world_model": {"training": {"dataset": {"data_dir": str(recording), "state_fields": [field]}}}},
-        "rollout_windows": {"random": ("demo_0", start)},
+        "config": {"world_model": {"training": training}},
+        "rollout_windows": {"random": ("demo_0", 0 if ood else start)},
     }
     if selection == "--long_eval_windows":
         checkpoint.update(
             rollout_windows={"random": ("demo_0", 0)},
-            long_rollout_windows={"random": ("demo_0", start)},
+            long_rollout_windows={"random": ("demo_0", 0 if ood else start)},
             long_rollout_steps=steps,
         )
+    if ood:
+        recording = tmp_path / "policy.hdf5"
+        with h5py.File(recording, "w") as handle:
+            handle.create_dataset(f"data/demo_1/{field}", data=values)
+            handle.create_dataset("data/demo_1/actions", data=values)
+            handle["data"].attrs["env_args"] = json.dumps({"env_name": "fake-task"})
+        training["logging"] = {"ood_recording": recording.name}
+        checkpoint["ood_rollout_windows"] = {"random": ("demo_1", start)}
+        if selection == "--long_eval_windows":
+            checkpoint["ood_rollout_windows"]["random"] = ("demo_1", 0)
+            checkpoint["ood_long_rollout_windows"] = {"random": ("demo_1", start)}
     checkpoint_path = tmp_path / "eval.pt"
     torch.save(checkpoint, checkpoint_path)
     monkeypatch.setattr(
@@ -47,8 +63,7 @@ def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkey
             "--checkpoint",
             str(checkpoint_path),
             selection,
-            "--task",
-            "fake-task",
+            *(("--ood",) if ood else ("--task", "fake-task")),
             "--window",
             "--device",
             "cpu",
@@ -74,9 +89,15 @@ def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkey
     visualizer = SimpleNamespace(render_rgb_array=None, set_camera_view=lambda *_: None, is_running=lambda: True)
     sim = SimpleNamespace(render=lambda: None, visualizers=[visualizer])
     env = SimpleNamespace(reset=lambda: None, sim=sim, step_dt=0.02, close=lambda: None)
+
+    def parse_env_cfg(task, **_):
+        assert task == "fake-task"
+        return SimpleNamespace(scene=SimpleNamespace(), sim=SimpleNamespace())
+
     namespace.update(
+        REPO_ROOT=tmp_path,
         load_world_model=lambda *_: (model, stats),
-        parse_env_cfg=lambda *_, **__: SimpleNamespace(scene=SimpleNamespace(), sim=SimpleNamespace()),
+        parse_env_cfg=parse_env_cfg,
         launch_simulation=lambda *_: nullcontext(),
         gym=SimpleNamespace(make=lambda *_, **__: SimpleNamespace(unwrapped=env)),
         make_visualizer_cfg=lambda *_: None,

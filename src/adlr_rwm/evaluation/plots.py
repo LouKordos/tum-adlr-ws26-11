@@ -28,7 +28,7 @@ def pick_rollout_scenarios(
 
 
 def rollout_scenario_indices(
-    state, field_slices: dict[str, slice], num_windows: int, history_horizon: int
+    state, field_slices: dict[str, slice], num_windows: int, history_horizon: int, *, include_fast_descent: bool = False
 ) -> dict[str, torch.Tensor]:
     """Indices in the scenario pool, shared by evaluation, rollout plots and videos.
 
@@ -37,6 +37,7 @@ def rollout_scenario_indices(
     lift_off: the object is still throughout the history and moves in the forecast (grasped, then lifted).
     in_motion: the object already moves at the last history step, so the history contains the dynamics.
     impact: the largest jumps of the object velocity in the forecast (landing, bouncing): the rare large errors.
+    fast_descent: an optional RL scenario where the object descends rapidly and clearly loses height.
     random: any window. Mostly a still object, like most of the data and so the average metrics.
     A scenario without qualifying windows is left out.
     """
@@ -51,6 +52,10 @@ def rollout_scenario_indices(
             "in_motion": speed[:, H - 1] > MOVING_SPEED,
             "impact": jump >= jump.quantile(IMPACT_QUANTILE),
         }
+        if include_fast_descent and "object_root_pose" in field_slices:
+            height = state[..., field_slices["object_root_pose"]][..., 2]
+            fall = height[:, H - 1] - height[:, H:].amin(dim=1)
+            qualifies["fast_descent"] = (fall >= 0.05) & (velocity[:, H:, 2].amin(dim=1) < -0.5)
     qualifies["random"] = torch.ones(len(state), dtype=torch.bool)
     generator = torch.Generator().manual_seed(0)
     picked = {}

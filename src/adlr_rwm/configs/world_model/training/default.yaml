@@ -1,6 +1,6 @@
 # Kwargs for adlr_rwm.data.RWMDataset (history/forecast horizons come from cfg.world_model).
 dataset:
-  data_dir: data/recordings   # single .hdf5 file or directory searched recursively
+  data_dir: ???              # state-machine training recording (one HDF5 file)
   stride: 1                   # step between window start indices within an episode
   only_successful: false      # skip episodes without the success flag
   preload: true               # load all episodes into RAM once (~0.8 GB for the 20k-episode recording)
@@ -63,6 +63,7 @@ logging:
     windows: 2048             # fixed subset for periodic validation (0 = disable sampled eval at all scopes)
     particles_per_head: 12    # particles per window = particles_per_head * ensemble_size
   scenario_eval_windows: 128  # maximum metric windows per scenario at each validation (0 = off)
+  ood_recording: ???          # separate RL-policy recording (one HDF5 file)
   long_horizon_eval:
     steps: 200                # fixed forecast steps for long scenario metrics, plots and videos at each validation (0 = off)
     windows: 256              # fixed scenario pool. Each window needs history + forecast rows.
