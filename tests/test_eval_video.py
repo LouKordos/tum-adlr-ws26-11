@@ -326,6 +326,7 @@ def test_training_evaluates_out_of_distribution_recording_at_every_eval(tmp_path
         control = torch.load(control_dir / name, map_location="cpu")
         assert snapshot["step"] == step
         assert snapshot["config"]["world_model"]["training"]["logging"]["ood_recording"] == str(ood)
+        assert snapshot["config"]["world_model"]["training"]["dataset"]["normalize_quaternions"] is True
         assert snapshot["long_rollout_steps"] == 6
         torch.testing.assert_close(snapshot["model"], control["model"], rtol=0, atol=0)
         torch.testing.assert_close(snapshot["normalization"], train_stats)

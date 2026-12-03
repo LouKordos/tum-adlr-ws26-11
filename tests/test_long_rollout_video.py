@@ -24,9 +24,12 @@ def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkey
     source_recording = tmp_path / "recording.hdf5"
     field = "states/articulation/robot/joint_position"
     values = np.arange(start + history + steps + 1, dtype=np.float32)[:, None]
+    actions = np.zeros((len(values), 8), dtype=np.float32)
+    actions[:, :1] = values
+    actions[:, 6] = 2
     with h5py.File(source_recording, "w") as handle:
         handle.create_dataset(f"data/demo_0/{field}", data=values - 1000 if ood else values)
-        handle.create_dataset("data/demo_0/actions", data=values - 1000 if ood else values)
+        handle.create_dataset("data/demo_0/actions", data=actions - 1000 if ood else actions)
     (tmp_path / "split.json").write_text(json.dumps({"val": ["recording.hdf5:demo_0"]}))
     training = {"dataset": {"data_dir": str(source_recording), "state_fields": [field]}}
     if not ood and selection == "--long_eval_windows":
@@ -46,9 +49,10 @@ def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkey
         recording = tmp_path / "policy.hdf5"
         with h5py.File(recording, "w") as handle:
             handle.create_dataset(f"data/demo_1/{field}", data=values)
-            handle.create_dataset("data/demo_1/actions", data=values)
+            handle.create_dataset("data/demo_1/actions", data=actions)
             handle["data"].attrs["env_args"] = json.dumps({"env_name": "fake-task"})
         training["logging"] = {"ood_recording": recording.name}
+        training["dataset"]["normalize_quaternions"] = True
         checkpoint["ood_rollout_windows"] = {"random": ("demo_1", start)}
         if selection == "--long_eval_windows":
             checkpoint["ood_rollout_windows"]["random"] = ("demo_1", 0)
@@ -81,8 +85,12 @@ def test_scenario_replay_uses_the_saved_window_and_one_forecast(tmp_path, monkey
     def forecast(state_windows, action_windows, forecast_steps):
         calls.append(forecast_steps)
         torch.testing.assert_close(state_windows, torch.from_numpy(values[None, start : start + history]))
-        torch.testing.assert_close(action_windows, torch.from_numpy(values[None, start : start + history + steps]))
-        return SimpleNamespace(mean=action_windows[:, history:] + 500)
+        expected = actions[None, start : start + history + steps].copy()
+        # Older checkpoints predate unit normalization.
+        if ood:
+            expected[..., 6] = 1
+        torch.testing.assert_close(action_windows, torch.from_numpy(expected))
+        return SimpleNamespace(mean=action_windows[:, history:, :1] + 500)
 
     model = SimpleNamespace(history_horizon=history, forecast_horizon=32, forecast=forecast)
     stats = {key: (torch.zeros(1), torch.ones(1)) for key in ("state", "action")}

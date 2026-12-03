@@ -3,6 +3,7 @@ dataset:
   data_dir: ???              # state-machine training recording (one HDF5 file)
   stride: 1                   # step between window start indices within an episode
   only_successful: false      # skip episodes without the success flag
+  normalize_quaternions: true # unit-normalize recorded rotations before computing training statistics
   preload: true               # load all episodes into RAM once (~0.8 GB for the 20k-episode recording)
   max_cached_episodes: 128    # per-worker LRU cache, only used with preload=false
 

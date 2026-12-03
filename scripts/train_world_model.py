@@ -122,6 +122,7 @@ def main(cfg: DictConfig) -> None:
         # state_dim/action_dim are not in the YAML because they depend on the recorded fields
         wm.state_dim = train_set.state_dim
         wm.action_dim = train_set.action_dim
+        tr.dataset.normalize_quaternions = train_set.normalize_quaternions
         tr.split.recording = recording.name
         tr.split.num_episodes = {name: len(ids) for name, ids in split.items()}
         tr.split.num_windows = {name: len(dataset) for name, dataset in datasets.items()}

@@ -26,8 +26,7 @@ DEFAULT_STATE_FIELDS: tuple[str, ...] = (
 
 DEFAULT_ACTION_FIELD = "actions"
 
-# Isaac Lab stores quaternions as (x, y, z, w). Since q and -q represent the
-# same rotation, signs are aligned per episode to keep targets continuous.
+# Isaac Lab stores quaternions as (x, y, z, w). Normalize their scale and align signs across each episode.
 DEFAULT_QUATERNION_SLICES: Mapping[str, slice] = {
     "actions": slice(3, 7),
     "processed_actions": slice(3, 7),
@@ -64,6 +63,7 @@ class RWMDataset(Dataset):
         max_cached_episodes: int = 128,
         return_meta: bool = False,
         quaternion_slices: Mapping[str, slice] | None = DEFAULT_QUATERNION_SLICES,
+        normalize_quaternions: bool = True,
         included_episodes: Collection[str] | None = None,
         preload: bool = True,
     ):
@@ -84,6 +84,7 @@ class RWMDataset(Dataset):
         self.max_cached_episodes = max_cached_episodes
         self.return_meta = return_meta
         self.quaternion_slices = dict(quaternion_slices or {})
+        self.normalize_quaternions = normalize_quaternions
         # Episode ids ("<file name>:<demo>") to index, e.g. one split's episodes. None = all episodes.
         self.included_episodes = None if included_episodes is None else set(included_episodes)
 
@@ -187,11 +188,21 @@ class RWMDataset(Dataset):
         return episodes, windows
 
     def _read_field(self, group: h5py.Group, field: str) -> Tensor:
-        """Read one dataset field as float32 and keep consecutive quaternions sign-consistent."""
+        """Read a field as float32, canonicalizing configured quaternions."""
         array = np.asarray(group[field][:], dtype=np.float32)
         quat_slice = self.quaternion_slices.get(field)
-        if quat_slice is not None and array.shape[-1] >= quat_slice.stop and len(array) >= 2:
+        if quat_slice is not None and array.shape[-1] >= quat_slice.stop:
             quat = array[:, quat_slice]
+            if self.normalize_quaternions:
+                # Recorded policies can send arbitrary quaternion magnitudes. IK uses the unit orientation.
+                norms = np.linalg.norm(quat.astype(np.float64), axis=-1)
+                invalid = (norms == 0) | ~np.isfinite(norms)
+                if invalid.any():
+                    row = int(np.flatnonzero(invalid)[0])
+                    raise ValueError(
+                        f"{group.file.filename}:{group.name}/{field} has an invalid quaternion at row {row}"
+                    )
+                quat /= norms[:, None]
             flips = np.cumprod(np.where(np.sum(quat[1:] * quat[:-1], axis=-1) < 0.0, -1.0, 1.0))
             quat[1:] *= flips[:, None]
         return torch.from_numpy(array)

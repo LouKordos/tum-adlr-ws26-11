@@ -646,13 +646,15 @@ def main() -> None:
     print(f"[INFO] checkpoint {checkpoint_path} (H={H}, F={F}), recording {recording.name}, task {task}")
 
     # Load the episodes with the training dataset class, so the model gets exactly the inputs it was trained on
-    # (same state fields in the same order, same quaternion sign fix). H and F only matter for its window index here.
+    # (same state field order and quaternion preprocessing). H and F only matter for its window index here.
     training_dataset = checkpoint["config"]["world_model"]["training"]["dataset"]
     preprocessing = {
         key: training_dataset[key]
         for key in ("state_fields", "action_field", "quaternion_slices")
         if key in training_dataset
     }
+    # Checkpoints without the flag used sign alignment with the recorded quaternion magnitudes.
+    preprocessing["normalize_quaternions"] = training_dataset.get("normalize_quaternions", False)
     dataset = RWMDataset(
         recording, H, F, included_episodes={episode_id for episode_id, _, _ in playbacks}, preload=True, **preprocessing
     )
