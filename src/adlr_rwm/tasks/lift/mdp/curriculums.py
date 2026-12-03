@@ -17,7 +17,7 @@ def linear_reward_weight(
     end_step: int,
 ) -> float:
     # Compute linear interpolation (clamped between 0.0 and 1.0)
-    step = env._sim_step_counter
+    step = env.common_step_counter
     alpha = min(max((step - start_step) / max(1, end_step - start_step), 0.0), 1.0)
     new_weight = start_weight + alpha * (end_weight - start_weight)
 

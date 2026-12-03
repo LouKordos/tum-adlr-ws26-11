@@ -32,16 +32,37 @@ def approach_velocity_penalty(
     obj_vel = obj.data.root_lin_vel_w
 
     # Relative distance and velocity
-    distance = torch.linalg.vector_norm(
-        ee_pos - obj_pos, dim=-1
-    )
+    distance = torch.linalg.vector_norm(ee_pos - obj_pos, dim=-1)
 
     relative_velocity = ee_vel - obj_vel
-    velocity_squared = torch.sum(
-        relative_velocity ** 2, dim=-1
-    )
+    velocity_squared = torch.sum(relative_velocity**2, dim=-1)
 
     # Smooth proximity weighting
     proximity = torch.sigmoid(k * (d0 - distance))
 
     return proximity * velocity_squared
+
+
+def ee_velocity_l2(
+    env: ManagerBasedRLEnv,
+    threshold: float = 0.15,
+    asset_cfg: SceneEntityCfg | None = None,
+    ee_body_name: str = "panda_hand",
+    object_cfg: SceneEntityCfg | None = None,
+) -> torch.Tensor:
+    """
+    Returns the L2 norm of the excess velocity of the end effector above a specified threshold.
+    If EE velocity falls below the threshold, a tensor of zeroes is returned instead.
+
+    """
+    if asset_cfg is None:
+        asset_cfg = SceneEntityCfg("robot")
+
+    robot = env.scene[asset_cfg.name]
+    body_ids, _ = robot.find_bodies(ee_body_name)
+    ee_speed = torch.linalg.vector_norm(robot.data.body_lin_vel_w[:, body_ids[0], :], dim=-1)
+
+    excess = torch.clamp(ee_speed - threshold, min=0.0)
+    norm_l2_excess = excess**2
+
+    return norm_l2_excess
