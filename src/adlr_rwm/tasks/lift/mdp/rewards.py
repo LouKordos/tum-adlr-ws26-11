@@ -66,3 +66,16 @@ def ee_velocity_l2(
     norm_l2_excess = excess**2
 
     return norm_l2_excess
+
+
+def tcp_table_distance_l2(
+    env: ManagerBasedRLEnv,
+    min_z: float = 0.012,
+    ee_frame_cfg: SceneEntityCfg = SceneEntityCfg("ee_frame"),
+) -> torch.Tensor:
+    """Quadratic penalty only when the TCP dips below min_z above the table (z=0.0)."""
+
+    ee_frame = env.scene[ee_frame_cfg.name]
+    tcp_z = ee_frame.data.target_pos_w[:, 0, 2]
+    violation = torch.clamp(min_z - tcp_z, min=0.0)
+    return violation**2

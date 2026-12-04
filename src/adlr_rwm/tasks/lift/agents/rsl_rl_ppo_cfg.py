@@ -49,7 +49,7 @@ ALGO_CFG = RslRlPpoAlgorithmCfg(
 class FrankaPPOBaseRunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 32
     max_iterations = 1500
-    save_interval = 50
+    save_interval = 200
     experiment_name = (MISSING,)  # type: ignore
     obs_groups = (MISSING,)  # type: ignore
     actor = (MISSING,)  # type: ignore

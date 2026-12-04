@@ -6,7 +6,7 @@ from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
 
-from adlr_rwm.tasks.lift.mdp.actions import ClippedRelativeIKCfg
+from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
 from adlr_rwm.tasks.lift.mdp.success import lift_success
 
@@ -24,17 +24,6 @@ class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
 class RecordedLiftCurriculumCfg:
     """Curriculum terms for the MDP."""
 
-    joint_vel_curriculum = CurriculumTermCfg(
-        func=linear_reward_weight,
-        params={
-            "term_name": "joint_vel",
-            "start_weight": -1e-4,
-            "end_weight": -2e-1,
-            "start_step": 0,
-            "end_step": 150_000,
-        },
-    )
-
     action_rate_curriculum = CurriculumTermCfg(
         func=linear_reward_weight,
         params={
@@ -42,13 +31,24 @@ class RecordedLiftCurriculumCfg:
             "start_weight": -1e-4,
             "end_weight": -1e-1,
             "start_step": 0,
-            "end_step": 150_000,
+            "end_step": 100_000,
+        },
+    )
+
+    joint_vel_curriculum = CurriculumTermCfg(
+        func=linear_reward_weight,
+        params={
+            "term_name": "joint_vel",
+            "start_weight": -1e-4,
+            "end_weight": -2e-1,
+            "start_step": 0,
+            "end_step": 100_000,
         },
     )
 
 
 @configclass
-class RecordedActionsCfg(lift_env_cfg.ActionsCfg):
+class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
     # Discrete -> continuous gripper.
     # Raw action in [-1, 1] maps linearly onto the finger joint limits [0, 0.04].
     # +1 is still fully open (0.04) and -1 still fully closed (0.0)
@@ -59,16 +59,17 @@ class RecordedActionsCfg(lift_env_cfg.ActionsCfg):
         rescale_to_limits=True,
     )
 
-    # Use relative pose commands for the IK controller instead of absolute and add clipping.
-    # Clipping is applied to the 6D [pos, rot] command coming from the policy.
-    arm_action = ClippedRelativeIKCfg(
+    # Use relative pose commands for the IK controller instead of absolute and squash them.
+    # The policy output is mapped through scale * tanh(raw) on the 6D [pos, rot] command,
+    # which bounds the per-step delta and keeps the response linear around the goal.
+    arm_action = TanhRelativeIKCfg(
         asset_name="robot",
         joint_names=["panda_joint.*"],
         body_name="panda_hand",
         controller=DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls"),
         body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=[0.0, 0.0, 0.107]),
-        pos_clip = (-0.05, 0.05),  # Max 5 cm translation per step
-        rot_clip = (-0.1, 0.1),    # Max 0.1 rad rotation per axis per step
+        pos_scale=0.02,  # Max 2 cm translation per step
+        rot_scale=0.1,   # Max 0.1 rad rotation per axis per step
     )
 
 
@@ -82,8 +83,11 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         super().__post_init__()
 
         # Parent __post_init__ installs its own arm/gripper terms; replace them afterward.
-        self.actions = RecordedActionsCfg()
+        self.actions = RecordedLiftActionsCfg()
 
         self.rewards.object_goal_tracking.weight = 35
         self.rewards.object_goal_tracking_fine_grained.weight = 25
         self.rewards.lifting_object.weight = 15
+        self.rewards.action_rate.weight = -1e-4
+        self.rewards.joint_vel.weight = -1e-4
+        # self.decimation = 5
