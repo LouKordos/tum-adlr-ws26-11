@@ -1,7 +1,10 @@
+import isaaclab.sim as sim_utils
+from isaaclab.assets import RigidObjectCfg
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
-from isaaclab.envs.mdp import JointPositionToLimitsActionCfg
+from isaaclab.envs.mdp import JointPositionToLimitsActionCfg, undesired_contacts
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
-from isaaclab.managers import CurriculumTermCfg, TerminationTermCfg
+from isaaclab.managers import CurriculumTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
+from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
@@ -35,17 +38,6 @@ class RecordedLiftCurriculumCfg:
         },
     )
 
-    joint_vel_curriculum = CurriculumTermCfg(
-        func=linear_reward_weight,
-        params={
-            "term_name": "joint_vel",
-            "start_weight": -1e-4,
-            "end_weight": -2e-1,
-            "start_step": 0,
-            "end_step": 100_000,
-        },
-    )
-
 
 @configclass
 class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
@@ -67,8 +59,8 @@ class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
         joint_names=["panda_joint.*"],
         body_name="panda_hand",
         controller=DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls"),
-        body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=[0.0, 0.0, 0.107]),
-        pos_scale=0.02,  # Max 2 cm translation per step
+        body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=(0.0, 0.0, 0.107)),
+        pos_scale=0.05,  # Max 2 cm translation per step
         rot_scale=0.1,   # Max 0.1 rad rotation per axis per step
     )
 
@@ -82,12 +74,43 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        # +---------+
+        # | ACTIONS |
+        # +---------+
         # Parent __post_init__ installs its own arm/gripper terms; replace them afterward.
         self.actions = RecordedLiftActionsCfg()
 
+        # +---------+
+        # | CONTACT |
+        # +---------+
+        # Enable PhysxContactReportAPI on all rigid body links of the robot
+        self.scene.robot.spawn.activate_contact_sensors = True
+
+        # Monitor arm + hand links (excluding panda_link0 base and fingers).
+        # Since these links should never touch anything (table or cube), it
+        # is enough to monitor net_forces_w_history only
+        self.scene.table_contact_sensor = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/panda_(link[1-7]|hand)",
+            update_period=0.0,
+            history_length=self.decimation,
+            debug_vis=True,
+        )
+
+        # +---------+
+        # | REWARDS |
+        # +---------+
         self.rewards.object_goal_tracking.weight = 35
         self.rewards.object_goal_tracking_fine_grained.weight = 25
         self.rewards.lifting_object.weight = 15
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
-        # self.decimation = 5
+
+        # RTable-body collision penalty
+        self.rewards.undesired_contacts = RewardTermCfg(
+            func=undesired_contacts,
+            weight=-2.0,
+            params={
+                "sensor_cfg": SceneEntityCfg("table_contact_sensor"),
+                "threshold": 0.2,
+            },
+        )
