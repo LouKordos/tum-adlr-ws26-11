@@ -11,16 +11,18 @@ from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeL
 
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
-from adlr_rwm.tasks.lift.mdp.success import lift_success
+from adlr_rwm.tasks.lift.mdp.success import object_held_at_goal
 
 
 @configclass
 class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
-    # Needed so that RecorderManager automatically labels successful and failed trajectories
-    # We call it success because that is how it's parsed by the recorder manager, and set time_out = True
-    # because that makes it set truncated instead of terminated. This makes sense because it is only True on the last
-    # timestep, so that the lifted cube actually has to *stay* lifted.
-    success = TerminationTermCfg(func=lift_success, time_out=True)
+    # Terminate early once the object has stayed near the goal for a sustained hold period,
+    # instead of only checking at the final timeout step.
+    success = TerminationTermCfg(
+        func=object_held_at_goal,
+        params={"position_threshold": 0.025, "hold_steps": 50},
+        time_out=False,
+    )
 
 
 @configclass
