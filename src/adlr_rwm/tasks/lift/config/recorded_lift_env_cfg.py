@@ -1,11 +1,17 @@
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
 from isaaclab.envs.mdp import JointPositionToLimitsActionCfg, undesired_contacts
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
-from isaaclab.managers import CurriculumTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
+from isaaclab.envs.mdp.events import randomize_rigid_body_scale
+from isaaclab.managers import CurriculumTermCfg, EventTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
+import isaaclab.sim as sim_utils
+from isaaclab_physx.sim.schemas import PhysxRigidBodyCfg
+from isaaclab.assets import RigidObjectCfg
+from isaaclab.sim.spawners.from_files.from_files_cfg import UsdFileCfg
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
 
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
@@ -19,6 +25,22 @@ class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
     # because that makes it set truncated instead of terminated. This makes sense because it is only True on the last
     # timestep, so that the lifted cube actually has to *stay* lifted.
     success = TerminationTermCfg(func=lift_success, params={"position_threshold": 0.05}, time_out=True)
+
+
+# @configclass
+# class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
+#     randomize_cube_scale = EventTermCfg(
+#         func=randomize_rigid_body_scale,
+#         mode="prestartup",
+#         params={
+#             "asset_cfg": SceneEntityCfg("object"),
+#             "scale_range": {
+#                 "x": (0.8, 1.2),
+#                 "y": (0.8, 1.2),
+#                 "z": (0.8, 1.2),
+#             },
+#         },
+#     )
 
 
 @configclass
@@ -66,6 +88,7 @@ class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
 @configclass
 class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     # No recorder here: PPO training uses this task too and must not write a dataset. collect.py enables it.
+    # events: object = RecordedLiftEventCfg()
     terminations: object = RecordedLiftTerminationsCfg()
     curriculum: object = RecordedLiftCurriculumCfg()
 
@@ -73,6 +96,9 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         super().__post_init__()
 
         self.decimation = 2
+        # # Required for prestartup USD randomization (e.g. scale randomization).
+        # # Note: Newton backend currently does not support replicate_physics=False.
+        # self.scene.replicate_physics = False
 
         # +---------+
         # | ACTIONS |
@@ -83,16 +109,48 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         # +---------+
         # | CONTACT |
         # +---------+
-        # Enable PhysxContactReportAPI on all rigid body links of the robot.
+        # Enable PhysxContactReportAPI on all rigid body links of the robot and object.
         self.scene.robot.spawn.activate_contact_sensors = True
+        self.scene.object.spawn.activate_contact_sensors = True
 
         # Monitor arm + hand links (excluding panda_link0 base and fingers).
         # Since these links should never touch anything (table or cube), it
         # is enough to monitor net_forces_w_history only.
-        self.scene.table_contact_sensor = ContactSensorCfg(
+        self.scene.panda_body_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/panda_(link[1-7]|hand)",
             update_period=0.0,
             history_length=self.decimation,
+            debug_vis=True,
+        )
+
+
+        # Spawn a rigid cuboid instead of the table prop.
+        # Done because contacts cannot be filtered against non-rigid body entities.
+        self.scene.table = RigidObjectCfg(
+            prim_path="{ENV_REGEX_NS}/Table",
+            init_state=RigidObjectCfg.InitialStateCfg(pos=[0.5, 0.0, -0.525]),
+            spawn=sim_utils.CuboidCfg(
+                size=(1.5, 1.0, 1.05),
+                activate_contact_sensors=True,
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                    kinematic_enabled=True,
+                    disable_gravity=True,
+                ),
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.01, 0.01, 0.01)),
+            ),
+        )
+
+        # Monitor contacts between the object and the two gripper fingers
+        self.scene.object_contacts = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Object",
+            update_period=0.0,
+            history_length=self.decimation,
+            filter_prim_paths_expr=[
+                "{ENV_REGEX_NS}/Robot/panda_leftfinger",
+                "{ENV_REGEX_NS}/Robot/panda_rightfinger",
+                "{ENV_REGEX_NS}/Table",
+            ],
             debug_vis=True,
         )
 
@@ -106,12 +164,14 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
 
-        # Table-body collision penalty (present in contacts_1).
+                # Table-body collision penalty (present in contacts_1).
         self.rewards.undesired_contacts = RewardTermCfg(
             func=undesired_contacts,
             weight=-2.0,
             params={
-                "sensor_cfg": SceneEntityCfg("table_contact_sensor"),
+                "sensor_cfg": SceneEntityCfg("panda_body_contact"),
                 "threshold": 0.2,
             },
         )
+
+    
