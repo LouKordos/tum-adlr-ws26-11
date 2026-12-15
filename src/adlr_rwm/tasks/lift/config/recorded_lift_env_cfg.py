@@ -1,18 +1,14 @@
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
 from isaaclab.envs.mdp import JointPositionToLimitsActionCfg, undesired_contacts
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
-from isaaclab.envs.mdp.events import randomize_rigid_body_scale
+from isaaclab.envs.mdp.events import randomize_rigid_body_scale, reset_root_state_uniform
 from isaaclab.managers import CurriculumTermCfg, EventTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
 import isaaclab.sim as sim_utils
-from isaaclab_physx.sim.schemas import PhysxRigidBodyCfg
 from isaaclab.assets import RigidObjectCfg
-from isaaclab.sim.spawners.from_files.from_files_cfg import UsdFileCfg
-from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
-
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
 from adlr_rwm.tasks.lift.mdp.success import lift_success
@@ -27,20 +23,37 @@ class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
     success = TerminationTermCfg(func=lift_success, params={"position_threshold": 0.05}, time_out=True)
 
 
-# @configclass
-# class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
-#     randomize_cube_scale = EventTermCfg(
-#         func=randomize_rigid_body_scale,
-#         mode="prestartup",
-#         params={
-#             "asset_cfg": SceneEntityCfg("object"),
-#             "scale_range": {
-#                 "x": (0.8, 1.2),
-#                 "y": (0.8, 1.2),
-#                 "z": (0.8, 1.2),
-#             },
-#         },
-#     )
+@configclass
+class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
+    randomize_cube_scale = EventTermCfg(
+        func=randomize_rigid_body_scale,
+        mode="prestartup",
+        params={
+            "asset_cfg": SceneEntityCfg("object"),
+            "scale_range": {
+                "x": (0.4, 0.8),
+                "y": (0.4, 0.8),
+                "z": (0.5, 2.5),
+            },
+        },
+    )
+
+    reset_object_position = EventTermCfg(
+        func=reset_root_state_uniform,
+        mode="reset",
+        params={
+            "pose_range": {
+                "x": (-0.1, 0.1),
+                "y": (-0.25, 0.25),
+                "z": (0.0, 0.0),
+                "roll": (0.0, 0.0),
+                "pitch": (0.0, 0.0),
+                "yaw": (-2, 2),
+            },
+            "velocity_range": {},
+            "asset_cfg": SceneEntityCfg("object", body_names="Object"),
+        },
+    )
 
 
 @configclass
@@ -88,7 +101,7 @@ class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
 @configclass
 class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     # No recorder here: PPO training uses this task too and must not write a dataset. collect.py enables it.
-    # events: object = RecordedLiftEventCfg()
+    events: object = RecordedLiftEventCfg()
     terminations: object = RecordedLiftTerminationsCfg()
     curriculum: object = RecordedLiftCurriculumCfg()
 
@@ -96,9 +109,8 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         super().__post_init__()
 
         self.decimation = 2
-        # # Required for prestartup USD randomization (e.g. scale randomization).
-        # # Note: Newton backend currently does not support replicate_physics=False.
-        # self.scene.replicate_physics = False
+        # Required for prestartup USD randomization
+        self.scene.replicate_physics = False
 
         # +---------+
         # | ACTIONS |
@@ -120,9 +132,8 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
             prim_path="{ENV_REGEX_NS}/Robot/panda_(link[1-7]|hand)",
             update_period=0.0,
             history_length=self.decimation,
-            debug_vis=True,
+            # debug_vis=True,
         )
-
 
         # Spawn a rigid cuboid instead of the table prop.
         # Done because contacts cannot be filtered against non-rigid body entities.
@@ -151,7 +162,7 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
                 "{ENV_REGEX_NS}/Robot/panda_rightfinger",
                 "{ENV_REGEX_NS}/Table",
             ],
-            debug_vis=True,
+            # debug_vis=True,
         )
 
         # +---------+
@@ -164,7 +175,7 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
 
-                # Table-body collision penalty (present in contacts_1).
+        # Table-body collision penalty (present in contacts_1).
         self.rewards.undesired_contacts = RewardTermCfg(
             func=undesired_contacts,
             weight=-2.0,
