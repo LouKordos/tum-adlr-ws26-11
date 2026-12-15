@@ -1,5 +1,3 @@
-import isaaclab.sim as sim_utils
-from isaaclab.assets import RigidObjectCfg
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
 from isaaclab.envs.mdp import JointPositionToLimitsActionCfg, undesired_contacts
 from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
@@ -11,18 +9,16 @@ from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeL
 
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
-from adlr_rwm.tasks.lift.mdp.success import object_held_at_goal
+from adlr_rwm.tasks.lift.mdp.success import lift_success
 
 
 @configclass
 class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
-    # Terminate early once the object has stayed near the goal for a sustained hold period,
-    # instead of only checking at the final timeout step.
-    success = TerminationTermCfg(
-        func=object_held_at_goal,
-        params={"position_threshold": 0.025, "hold_steps": 50},
-        time_out=False,
-    )
+    # Needed so that RecorderManager automatically labels successful and failed trajectories.
+    # We call it success because that is how it's parsed by the recorder manager, and set time_out = True
+    # because that makes it set truncated instead of terminated. This makes sense because it is only True on the last
+    # timestep, so that the lifted cube actually has to *stay* lifted.
+    success = TerminationTermCfg(func=lift_success, params={"position_threshold": 0.05}, time_out=True)
 
 
 @configclass
@@ -34,7 +30,7 @@ class RecordedLiftCurriculumCfg:
         params={
             "term_name": "action_rate",
             "start_weight": -1e-4,
-            "end_weight": -1e-1,
+            "end_weight": -0.1,
             "start_step": 0,
             "end_step": 100_000,
         },
@@ -62,8 +58,8 @@ class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
         body_name="panda_hand",
         controller=DifferentialIKControllerCfg(command_type="pose", use_relative_mode=True, ik_method="dls"),
         body_offset=DifferentialInverseKinematicsActionCfg.OffsetCfg(pos=(0.0, 0.0, 0.107)),
-        pos_scale=0.05,  # Max 2 cm translation per step
-        rot_scale=0.1,   # Max 0.1 rad rotation per axis per step
+        pos_scale=0.05,  # Max translation per step (m)
+        rot_scale=0.1,   # Max rotation per axis per step (rad)
     )
 
 
@@ -76,6 +72,8 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        self.decimation = 2
+
         # +---------+
         # | ACTIONS |
         # +---------+
@@ -85,12 +83,12 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         # +---------+
         # | CONTACT |
         # +---------+
-        # Enable PhysxContactReportAPI on all rigid body links of the robot
+        # Enable PhysxContactReportAPI on all rigid body links of the robot.
         self.scene.robot.spawn.activate_contact_sensors = True
 
         # Monitor arm + hand links (excluding panda_link0 base and fingers).
         # Since these links should never touch anything (table or cube), it
-        # is enough to monitor net_forces_w_history only
+        # is enough to monitor net_forces_w_history only.
         self.scene.table_contact_sensor = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/panda_(link[1-7]|hand)",
             update_period=0.0,
@@ -101,13 +99,14 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         # +---------+
         # | REWARDS |
         # +---------+
+        # Restore contacts_1 reward settings.
         self.rewards.object_goal_tracking.weight = 35
         self.rewards.object_goal_tracking_fine_grained.weight = 25
         self.rewards.lifting_object.weight = 15
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
 
-        # RTable-body collision penalty
+        # Table-body collision penalty (present in contacts_1).
         self.rewards.undesired_contacts = RewardTermCfg(
             func=undesired_contacts,
             weight=-2.0,
