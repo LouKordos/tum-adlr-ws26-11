@@ -1,16 +1,39 @@
+import isaaclab.sim as sim_utils
+from isaaclab.assets import RigidObjectCfg
 from isaaclab.controllers.differential_ik_cfg import DifferentialIKControllerCfg
-from isaaclab.envs.mdp import JointPositionToLimitsActionCfg, undesired_contacts
-from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsActionCfg
+from isaaclab.envs.mdp.actions.actions_cfg import (
+    DifferentialInverseKinematicsActionCfg,
+    JointPositionToLimitsActionCfg,
+)
 from isaaclab.envs.mdp.events import randomize_rigid_body_scale, reset_root_state_uniform
-from isaaclab.managers import CurriculumTermCfg, EventTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
+from isaaclab.envs.mdp.observations import (
+    generated_commands,
+    joint_pos_rel,
+    joint_vel_rel,
+    last_action,
+)
+from isaaclab.envs.mdp.rewards import undesired_contacts
+from isaaclab.managers import (
+    CurriculumTermCfg,
+    EventTermCfg,
+    ObservationGroupCfg as ObsGroup,
+    ObservationTermCfg as ObsTerm,
+    RewardTermCfg,
+    SceneEntityCfg,
+    TerminationTermCfg,
+)
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 from isaaclab_tasks.contrib.lift import lift_env_cfg
 from isaaclab_tasks.contrib.lift.config.franka.ik_abs_env_cfg import FrankaCubeLiftEnvCfg
-import isaaclab.sim as sim_utils
-from isaaclab.assets import RigidObjectCfg
+from isaaclab_tasks.contrib.lift.mdp.observations import object_position_in_robot_root_frame
+
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
+from adlr_rwm.tasks.lift.mdp.observations import (
+    object_orientation_in_robot_root_frame,
+    object_scale,
+)
 from adlr_rwm.tasks.lift.mdp.success import lift_success
 
 
@@ -48,7 +71,7 @@ class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
                 "z": (0.0, 0.0),
                 "roll": (0.0, 0.0),
                 "pitch": (0.0, 0.0),
-                "yaw": (-2, 2),
+                "yaw": (-2.0, 2.0),
             },
             "velocity_range": {},
             "asset_cfg": SceneEntityCfg("object", body_names="Object"),
@@ -99,8 +122,32 @@ class RecordedLiftActionsCfg(lift_env_cfg.ActionsCfg):
 
 
 @configclass
+class RecordedLiftObservationsCfg:
+    """Observation specifications for the MDP."""
+
+    @configclass
+    class PolicyCfg(ObsGroup):
+        """Observations for policy group."""
+
+        joint_pos = ObsTerm(func=joint_pos_rel)
+        joint_vel = ObsTerm(func=joint_vel_rel)
+        object_position = ObsTerm(func=object_position_in_robot_root_frame)
+        object_orientation = ObsTerm(func=object_orientation_in_robot_root_frame)
+        object_scale = ObsTerm(func=object_scale)
+        target_object_position = ObsTerm(func=generated_commands, params={"command_name": "object_pose"})
+        actions = ObsTerm(func=last_action)
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+
+    policy: PolicyCfg = PolicyCfg()
+
+
+@configclass
 class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
     # No recorder here: PPO training uses this task too and must not write a dataset. collect.py enables it.
+    observations: object = RecordedLiftObservationsCfg()
     events: object = RecordedLiftEventCfg()
     terminations: object = RecordedLiftTerminationsCfg()
     curriculum: object = RecordedLiftCurriculumCfg()
@@ -184,5 +231,3 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
                 "threshold": 0.2,
             },
         )
-
-    
