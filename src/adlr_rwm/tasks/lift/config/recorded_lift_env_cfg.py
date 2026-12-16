@@ -5,7 +5,7 @@ from isaaclab.envs.mdp.actions.actions_cfg import (
     DifferentialInverseKinematicsActionCfg,
     JointPositionToLimitsActionCfg,
 )
-from isaaclab.envs.mdp.events import randomize_rigid_body_scale, reset_root_state_uniform
+from isaaclab.envs.mdp.events import randomize_rigid_body_scale
 from isaaclab.envs.mdp.observations import (
     generated_commands,
     joint_pos_rel,
@@ -21,7 +21,6 @@ from isaaclab.managers import (
     RewardTermCfg,
     SceneEntityCfg,
     TerminationTermCfg,
-    RewardTermCfg,
 )
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
@@ -31,6 +30,7 @@ from isaaclab_tasks.contrib.lift.mdp.observations import object_position_in_robo
 
 from adlr_rwm.tasks.lift.mdp.actions import TanhRelativeIKCfg
 from adlr_rwm.tasks.lift.mdp.curriculums import linear_reward_weight
+from adlr_rwm.tasks.lift.mdp.events import reset_object_on_surface
 from adlr_rwm.tasks.lift.mdp.observations import (
     object_orientation_in_robot_root_frame,
     object_scale,
@@ -38,6 +38,18 @@ from adlr_rwm.tasks.lift.mdp.observations import (
 from adlr_rwm.tasks.lift.mdp.success import lift_success
 from adlr_rwm.tasks.lift.mdp.rewards import object_is_lifted
 
+# Nominal (unscaled) cube side length.
+BASE_OBJECT_HEIGHT = 0.06
+# Top of the table cuboid in world coordinates (center is at -0.525, height 1.05).
+TABLE_SURFACE_Z = 0.0
+SPAWN_CLEARANCE = 0.002
+
+# Range of object scales randomized on reset
+SCALE_RANGE = {
+    "x": (0.4, 0.8),
+    "y": (0.4, 0.8),
+    "z": (0.4, 2.4),
+}
 
 @configclass
 class RecordedLiftTerminationsCfg(lift_env_cfg.TerminationsCfg):
@@ -55,28 +67,21 @@ class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
         mode="prestartup",
         params={
             "asset_cfg": SceneEntityCfg("object"),
-            "scale_range": {
-                "x": (0.4, 0.8),
-                "y": (0.4, 0.8),
-                "z": (0.8, 2.4),
-            },
-        },
+            "scale_range": SCALE_RANGE
+        }
     )
 
     reset_object_position = EventTermCfg(
-        func=reset_root_state_uniform,
+        func=reset_object_on_surface,
         mode="reset",
         params={
-            "pose_range": {
-                "x": (-0.1, 0.1),
-                "y": (-0.25, 0.25),
-                "z": (0.0, 0.0),
-                "roll": (0.0, 0.0),
-                "pitch": (0.0, 0.0),
-                "yaw": (-2.0, 2.0),
-            },
-            "velocity_range": {},
             "asset_cfg": SceneEntityCfg("object", body_names="Object"),
+            "surface_z": TABLE_SURFACE_Z,
+            "nominal_height": BASE_OBJECT_HEIGHT,
+            "clearance": SPAWN_CLEARANCE,
+            "xy_range": {"x": (-0.1, 0.1), "y": (-0.25, 0.25)},
+            "yaw_range": (-2.0, 2.0),
+            "velocity_range": {},
         },
     )
 
@@ -91,8 +96,8 @@ class RecordedLiftCurriculumCfg:
             "term_name": "action_rate",
             "start_weight": -1e-4,
             "end_weight": -0.1,
-            "start_step": 0,
-            "end_step": 100_000,
+            "start_step": 50_000,
+            "end_step": 150_000,
         },
     )
 
@@ -134,8 +139,8 @@ class RecordedLiftObservationsCfg:
         joint_pos = ObsTerm(func=joint_pos_rel)
         joint_vel = ObsTerm(func=joint_vel_rel)
         object_position = ObsTerm(func=object_position_in_robot_root_frame)
-        object_orientation = ObsTerm(func=object_orientation_in_robot_root_frame)
-        object_scale = ObsTerm(func=object_scale)
+        # object_orientation = ObsTerm(func=object_orientation_in_robot_root_frame)
+        # object_scale = ObsTerm(func=object_scale)
         target_object_position = ObsTerm(func=generated_commands, params={"command_name": "object_pose"})
         actions = ObsTerm(func=last_action)
 
@@ -158,6 +163,7 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         super().__post_init__()
 
         self.decimation = 2
+
         # Required for prestartup USD randomization
         self.scene.replicate_physics = False
 
@@ -222,7 +228,13 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         self.rewards.object_goal_tracking_fine_grained.weight = 25
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
-        self.rewards.lifting_object = RewardTermCfg(func=object_is_lifted, weight=15.0)
+        self.rewards.lifting_object = RewardTermCfg(
+            func=object_is_lifted,
+            params={
+                "base_height": BASE_OBJECT_HEIGHT
+            },
+            weight=15.0
+        )
 
         # Table-body collision penalty (present in contacts_1).
         self.rewards.undesired_contacts = RewardTermCfg(
