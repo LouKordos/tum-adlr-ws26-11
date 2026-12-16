@@ -15,6 +15,7 @@ wandb/
 *.ckpt
 *.h5
 *.hdf5
+*.elf
 .pyright/
 .vscode/
 test.py

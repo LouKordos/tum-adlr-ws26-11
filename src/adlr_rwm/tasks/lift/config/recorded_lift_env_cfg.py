@@ -56,7 +56,7 @@ class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
             "scale_range": {
                 "x": (0.4, 0.8),
                 "y": (0.4, 0.8),
-                "z": (0.5, 2.5),
+                "z": (0.8, 4.0),
             },
         },
     )
