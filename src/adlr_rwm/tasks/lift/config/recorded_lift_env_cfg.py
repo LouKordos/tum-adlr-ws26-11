@@ -21,6 +21,7 @@ from isaaclab.managers import (
     RewardTermCfg,
     SceneEntityCfg,
     TerminationTermCfg,
+    RewardTermCfg,
 )
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
@@ -35,6 +36,7 @@ from adlr_rwm.tasks.lift.mdp.observations import (
     object_scale,
 )
 from adlr_rwm.tasks.lift.mdp.success import lift_success
+from adlr_rwm.tasks.lift.mdp.rewards import object_is_lifted
 
 
 @configclass
@@ -56,7 +58,7 @@ class RecordedLiftEventCfg(lift_env_cfg.EventCfg):
             "scale_range": {
                 "x": (0.4, 0.8),
                 "y": (0.4, 0.8),
-                "z": (0.8, 4.0),
+                "z": (0.8, 2.4),
             },
         },
     )
@@ -218,9 +220,9 @@ class RecordedLiftEnvCfg(FrankaCubeLiftEnvCfg):
         # Restore contacts_1 reward settings.
         self.rewards.object_goal_tracking.weight = 35
         self.rewards.object_goal_tracking_fine_grained.weight = 25
-        self.rewards.lifting_object.weight = 15
         self.rewards.action_rate.weight = -1e-4
         self.rewards.joint_vel.weight = -1e-4
+        self.rewards.lifting_object = RewardTermCfg(func=object_is_lifted, weight=15.0)
 
         # Table-body collision penalty (present in contacts_1).
         self.rewards.undesired_contacts = RewardTermCfg(

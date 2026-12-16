@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING
 import torch
 from isaaclab.managers import SceneEntityCfg
 
+# need object heights for correct lifted status flagging
+from adlr_rwm.tasks.lift.mdp.observations import object_scale
+
 if TYPE_CHECKING:
+    from isaaclab.assets import RigidObject
     from isaaclab.envs import ManagerBasedRLEnv
 
 
@@ -79,3 +83,16 @@ def tcp_table_distance_l2(
     tcp_z = ee_frame.data.target_pos_w[:, 0, 2]
     violation = torch.clamp(min_z - tcp_z, min=0.0)
     return violation**2
+
+
+def object_is_lifted(
+    env: ManagerBasedRLEnv,
+    clearance: float = 0.04,
+    base_height: float = 0.06,
+    object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+) -> torch.Tensor:
+    """Reward the agent for lifting the object above its resting half-height plus clearance."""
+    obj: RigidObject = env.scene[object_cfg.name]
+
+    half_heights = 0.5 * base_height * object_scale(env, object_cfg)[:, 2]
+    return torch.where(obj.data.root_pos_w.torch[:, 2] > half_heights + clearance, 1.0, 0.0)
